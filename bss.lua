@@ -889,7 +889,7 @@ local NPC_QUEST_WEIGHT = {
 -- Mobs that cannot be dodged reliably: leave the field instead.
 -- untilBees = bee count from which the mob is fought normally (math.huge = always avoid)
 local DEADLY_MOBS = {
-    { pat = "werewolf",     untilBees = math.huge },
+    -- Werewolf is fought now (hop dodge, see hopDodgeStep): 250 HP, killed in 28 s at 18 bees
     { pat = "king beetle",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
     { pat = "tunnel bear",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
     { pat = "coconut crab", untilBees = 45 },
@@ -2529,6 +2529,45 @@ local function findSafeTpPoint(fieldPart, threats, playerPos)
     return bestPos
 end
 
+-- Short hop straight up over a mob's attack. Werewolf (measured live, 18 bees): walks at 25,
+-- stops 30-50 studs away, then leaps at 200-400 studs/s for 35% HP. A sideways teleport after
+-- the leap started still took 2 hits of 7; hopping 15 studs for 0.7 s on the leap, or for 1 s
+-- after a big mob stood still for 2 s, took 0 hits and the bees killed it in 28 s. Hovering
+-- 35 studs up for longer made it stop attacking and despawn, so the hops stay short and low.
+local hopUntil, hopPos = 0, nil
+local mobStillSince = setmetatable({}, { __mode = "k" })
+local function hopDodgeStep(r, fieldPart, threats)
+    local now = os.clock()
+    if hopPos then
+        if now < hopUntil then
+            r.CFrame = CFrame.new(hopPos)
+            r.AssemblyLinearVelocity = Vector3.zero
+            return true
+        end
+        hopPos = nil
+    end
+    for _, th in ipairs(threats or {}) do
+        local centerDist = th.dist + th.pad
+        if th.speed < 5 then
+            mobStillSince[th.model] = mobStillSince[th.model] or now
+        else
+            mobStillSince[th.model] = nil
+        end
+        local leaping = th.speed > 55 and (th.closing or 0) > 20 and centerDist < 80
+        local still = mobStillSince[th.model]
+        local windup = still and now - still > 2.0 and centerDist < 60 and th.radius >= 7
+        if leaping or windup then
+            mobStillSince[th.model] = nil
+            hopPos = Vector3.new(r.Position.X, fieldPart.Position.Y + 18, r.Position.Z)
+            hopUntil = now + (leaping and 0.7 or 1.0)
+            r.CFrame = CFrame.new(hopPos)
+            r.AssemblyLinearVelocity = Vector3.zero
+            return true, th
+        end
+    end
+    return false
+end
+
 local function tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, isDangerous)
     local now = os.clock()
     if (now - lastMobTpAt) < 0.35 then return false end
@@ -2752,7 +2791,11 @@ local function huntMobQuestStep(mobTarget)
             clearSince = nil
             local dangerous = hasDangerousThreat(threats, state.assessment.beeCount)
             local nt = threats[1]
-            if (dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true))
+            local hopping, hopFrom = hopDodgeStep(r, fieldPart, threats)
+            if hopping then
+                state.status = string.format("Прыжок над атакой (%s)", mobTarget.fieldName)
+                state.reason = string.format("Атака %s — подскок вверх", (hopFrom or nt).name)
+            elseif (dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true))
                 or tryDodgeDangerousMobByTp(r, fieldPart, threats, nt, false)
             then
                 local who = (dangerous or nt).name
@@ -3010,12 +3053,19 @@ local function farmFieldStep()
         end
 
         local tpFrom = nil
-        if dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true) then
+        local hopping, hopFrom = hopDodgeStep(r, fieldPart, threats)
+        if hopping then
+            tpFrom = nil
+        elseif dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true) then
             tpFrom = dangerous
         elseif nearestThreat and tryDodgeDangerousMobByTp(r, fieldPart, threats, nearestThreat, false) then
             tpFrom = nearestThreat
         end
-        if tpFrom then
+        if hopping then
+            currentToken = nil
+            state.status = "Прыжок над атакой: " .. fieldName
+            state.reason = string.format("Атака %s — подскок вверх", (hopFrom or nearestThreat or { name = "моба" }).name)
+        elseif tpFrom then
             currentToken = nil
             state.status = "ТП за спину: " .. fieldName
             state.reason = string.format("Атака %s — телепорт в безопасную точку за спину", tpFrom.name)
