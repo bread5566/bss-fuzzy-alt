@@ -33,7 +33,18 @@ local CONFIG = {
     AvoidDeadlyMobsUntilBees = 35, -- below this bee count leave fields with Werewolf etc. instead of dodging
     FieldAvoidSeconds = 150,      -- how long to stay away from a field where a deadly mob appeared
     RetreatHealthFraction = 0.5,  -- teleport to hive when health drops below this while mobs are near
+    -- Quests from these NPCs are ignored completely (no farming for them, no new quests taken).
+    -- Ready quests are still turned in for the free reward.
+    IgnoredQuestNpcs = { "Brown Bear" },
 }
+
+local function isIgnoredQuestNpc(npc)
+    local low = string.lower(tostring(npc or ""))
+    for _, n in ipairs(CONFIG.IgnoredQuestNpcs) do
+        if low == string.lower(n) then return true end
+    end
+    return false
+end
 
 -- Все 23 поля и минимальное количество пчел для входа (из fields/README.md)
 local FIELDS = {
@@ -935,7 +946,7 @@ local function chooseBestField()
     local bestField, bestReason, bestCost, bestKey = nil, nil, math.huge, nil
     local lockedCost, lockedField, lockedReason = nil, nil, nil
     for _, qt in ipairs(targets) do
-        if not qt.canComplete and qt.key then
+        if not qt.canComplete and qt.key and not isIgnoredQuestNpc(qt.npc) then
             local seen = questProgressSeen[qt.key]
             if not seen or (qt.current or 0) > seen.value then
                 questProgressSeen[qt.key] = { value = qt.current or 0, since = now }
@@ -1414,7 +1425,9 @@ local function interactWithQuestNPCs()
     local okAll, allQuests = pcall(function() return qmod:GetAllQuests() end)
     for _, npcInfo in ipairs(QUEST_NPC_PRIORITY) do
         if not state.running or not state.alive then return end
-        if state.assessment.beeCount >= npcInfo.minBees and not activeNpcs[npcInfo.name] then
+        if not isIgnoredQuestNpc(npcInfo.name)
+            and state.assessment.beeCount >= npcInfo.minBees and not activeNpcs[npcInfo.name]
+        then
             local took = false
             if okAll and type(allQuests) == "table" then
                 for _, q in pairs(allQuests) do
@@ -1520,7 +1533,7 @@ local function feedBeesForQuests()
     for _, ft in ipairs(targets) do
         if not state.alive then break end
         local failT = feedFailUntil[ft.key]
-        if not failT or os.clock() >= failT then
+        if not isIgnoredQuestNpc(ft.npc) and (not failT or os.clock() >= failT) then
             local stats = getClientStats()
             local itemName, have = findInventoryItem(stats, ft.item)
 
@@ -1885,6 +1898,105 @@ local GEAR_UPGRADES = {
 
 local gearSkipUntil = {}
 
+-- Reads real shop prices from the game's own ModuleScripts in ReplicatedStorage.
+-- Falls back to the hardcoded cost in GEAR_UPGRADES when an item is not found.
+local priceIndex = nil
+local priceIndexBuiltAt = 0
+local PRICE_MODULE_HINTS = { "collector", "accessor", "item", "shop", "gear", "backpack", "container", "equip" }
+local COST_FIELDS = { "Cost", "Costs", "Price", "HoneyCost", "ShopCost", "Ingredients", "Recipe" }
+
+local function parseCost(def)
+    local honey, ingredients = nil, {}
+    local function addEntry(name, amount)
+        amount = tonumber(amount)
+        if not name or not amount then return end
+        if string.lower(tostring(name)) == "honey" then
+            honey = (honey or 0) + amount
+        else
+            ingredients[tostring(name)] = (ingredients[tostring(name)] or 0) + amount
+        end
+    end
+    for _, field in ipairs(COST_FIELDS) do
+        local v = def[field]
+        if type(v) == "number" then
+            honey = (honey or 0) + v
+        elseif type(v) == "table" then
+            for k, item in pairs(v) do
+                if type(k) == "string" and type(item) == "number" then
+                    addEntry(k, item)
+                elseif type(item) == "table" then
+                    addEntry(item.Type or item.Name or item.Item or item.Category, item.Amount or item.Count or item.Value)
+                end
+            end
+        end
+    end
+    return honey, ingredients
+end
+
+local function buildPriceIndex()
+    local wanted = {}
+    for _, g in ipairs(GEAR_UPGRADES) do wanted[g.name] = true end
+    local index = {}
+    local seen = {}
+
+    local function walk(t, depth, keyName, source)
+        if depth > 6 or seen[t] then return end
+        seen[t] = true
+        local nm = (type(rawget(t, "Name")) == "string" and rawget(t, "Name")) or keyName
+        if nm and wanted[nm] and not index[nm] then
+            local honey, ingredients = parseCost(t)
+            if honey and honey > 0 then
+                index[nm] = { honey = honey, ingredients = ingredients, source = source }
+            end
+        end
+        for k, v in pairs(t) do
+            if type(v) == "table" then
+                walk(v, depth + 1, type(k) == "string" and k or nil, source)
+            end
+        end
+    end
+
+    for _, mod in ipairs(ReplicatedStorage:GetDescendants()) do
+        if mod:IsA("ModuleScript") then
+            local low = string.lower(mod.Name)
+            local match = false
+            for _, hint in ipairs(PRICE_MODULE_HINTS) do
+                if string.find(low, hint, 1, true) then match = true break end
+            end
+            if match then
+                local ok, data = pcall(require, mod)
+                if ok and type(data) == "table" then
+                    pcall(walk, data, 0, nil, mod:GetFullName())
+                end
+            end
+        end
+    end
+    return index
+end
+
+local function getGearPrice(g)
+    if not priceIndex or (next(priceIndex) == nil and os.clock() - priceIndexBuiltAt > 60) then
+        priceIndex = buildPriceIndex()
+        priceIndexBuiltAt = os.clock()
+    end
+    local info = priceIndex[g.name]
+    if info then
+        return info.honey, info.ingredients, "game"
+    end
+    return g.cost, {}, "table"
+end
+
+-- Prints what prices were found (open the console with F9)
+local function dumpGearPrices()
+    priceIndex = nil
+    for _, g in ipairs(GEAR_UPGRADES) do
+        local honey, ingredients, src = getGearPrice(g)
+        local ing = {}
+        for k, v in pairs(ingredients) do table.insert(ing, k .. " x" .. v) end
+        print(string.format("[BSS] %-22s %12s honey  [%s] %s", g.name, formatNumber(honey), src, table.concat(ing, ", ")))
+    end
+end
+
 local function autoBuyEquipment()
     local stats = getClientStats()
     local events = getEventsFolder()
@@ -1969,12 +2081,25 @@ local function autoBuyEquipment()
     local honey = tonumber(stats.Honey) or 0
     local now = os.clock()
     local bestPerGroup = {}
+    local priceOf = {}
     for _, g in ipairs(GEAR_UPGRADES) do
+        local cost, ingredients, src = getGearPrice(g)
+        -- Every ingredient (Glue, Blue Extract, ...) must already be in the inventory
+        local hasIngredients = true
+        for ingName, ingAmount in pairs(ingredients) do
+            local _, have = findInventoryItem(stats, ingName)
+            if have < ingAmount then
+                hasIngredients = false
+                break
+            end
+        end
+        priceOf[g.name] = { cost = cost, src = src }
         local skipUntil = gearSkipUntil[g.name]
         if not owned[g.name]
             and (not skipUntil or now >= skipUntil)
             and g.tier > (curTier[g.group] or 0)
-            and honey >= g.cost
+            and honey >= cost
+            and hasIngredients
         then
             local prev = bestPerGroup[g.group]
             if not prev or g.tier > prev.tier then
@@ -1988,7 +2113,7 @@ local function autoBuyEquipment()
         table.insert(toBuy, g)
     end
     if #toBuy == 0 then return end
-    table.sort(toBuy, function(a, b) return a.cost > b.cost end)
+    table.sort(toBuy, function(a, b) return priceOf[a.name].cost > priceOf[b.name].cost end)
 
     local boughtAny = false
     local visitedShop = nil
@@ -1996,7 +2121,8 @@ local function autoBuyEquipment()
         if not state.running or not state.alive then break end
         local curStats = getClientStats()
         local curHoney = (curStats and tonumber(curStats.Honey)) or 0
-        if curHoney < g.cost then continue end
+        local gCost = priceOf[g.name].cost
+        if curHoney < gCost then continue end
 
         local sh = shops:FindFirstChild(g.shop)
         local floorObj = sh and sh:FindFirstChild("Floor")
@@ -2006,7 +2132,8 @@ local function autoBuyEquipment()
         if floorPart and floorPart:IsA("BasePart") then
             if visitedShop ~= g.shop then
                 state.status = "Покупка экипировки: " .. g.name
-                state.reason = string.format("Летим в %s за %s (%s мёда)", g.shop, g.name, formatNumber(g.cost))
+                state.reason = string.format("Летим в %s за %s (%s мёда, цена: %s)", g.shop, g.name, formatNumber(gCost),
+                    priceOf[g.name].src == "game" and "из игры" or "из таблицы")
                 teleportTo(floorPart.CFrame)
                 visitedShop = g.shop
                 task.wait(0.25)
@@ -2158,7 +2285,9 @@ end
 local function findReadyMobQuestTarget()
     local mobTargets = {}
     for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
-        table.insert(mobTargets, mt)
+        if not isIgnoredQuestNpc(mt.npc) then
+            table.insert(mobTargets, mt)
+        end
     end
     -- Main bears first, then the quest with the fewest kills left
     table.sort(mobTargets, function(a, b)
@@ -2860,6 +2989,7 @@ _G.BSS_FuzzyAlt = {
     State = state,
     Config = CONFIG,
     Assess = assessAccount,
+    DumpPrices = dumpGearPrices,
     Destroy = function()
         state.alive = false
         state.running = false
