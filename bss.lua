@@ -33,6 +33,10 @@ local CONFIG = {
     AvoidDeadlyMobsUntilBees = 35, -- below this bee count leave fields with Werewolf etc. instead of dodging
     FieldAvoidSeconds = 150,      -- how long to stay away from a field where a deadly mob appeared
     RetreatHealthFraction = 0.5,  -- teleport to hive when health drops below this while mobs are near
+    -- Buying quest food is off: in the live game a fed Treat left the inventory but the
+    -- Mother Bear "Feed Treats" counter did not move, and 170K honey went on Treats that counted for nothing.
+    BuyQuestFood = false,
+    FoodBudgetFraction = 0.25,    -- if BuyQuestFood is on: share of current honey spent per run (Treat = 10K)
     -- Quests from these NPCs are ignored completely (no farming for them, no new quests taken).
     -- Ready quests are still turned in for the free reward.
     -- Matched by substring, case-insensitive ("dapper" matches "Dapper Bear")
@@ -331,7 +335,10 @@ local function scanHive()
         local cells = hive:FindFirstChild("Cells")
         if cells then
             for _, cell in ipairs(cells:GetChildren()) do
-                maxSlots += 1
+                local lockedVal = cell:FindFirstChild("CellLocked")
+                if not (lockedVal and lockedVal.Value) then
+                    maxSlots += 1
+                end
                 local beeType = cell:FindFirstChild("BeeType")
                 local cellType = cell:FindFirstChild("CellType")
                 local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
@@ -417,6 +424,19 @@ local function getClientStats()
         if ok and type(st) == "table" then return st end
     end
     return nil
+end
+
+-- Quests:CanComplete sometimes throws "require can not be used during the parallel phase"
+-- (seen in the live game). When it does, decide from Progress: every task at fraction >= 1.
+local function isQuestReady(qmod, qname, stats)
+    local ok, res = pcall(function() return qmod:CanComplete(qname, stats) end)
+    if ok then return res == true end
+    local okP, prog = pcall(function() return qmod:Progress(qname, stats) end)
+    if not okP or type(prog) ~= "table" or #prog == 0 then return false end
+    for _, p in ipairs(prog) do
+        if type(p) ~= "table" or (tonumber(p[1]) or 0) < 1 then return false end
+    end
+    return true
 end
 
 local function getQuestsModule()
@@ -540,8 +560,7 @@ local function scanActiveQuests()
             if okDef and type(qdef) == "table" then
                 local npc = qdef.NPC or "NPC"
                 local okProg, prog = pcall(function() return qmod:Progress(qname, stats) end)
-                local okComp, canComplete = pcall(function() return qmod:CanComplete(qname, stats) end)
-                canComplete = okComp and canComplete or false
+                local canComplete = isQuestReady(qmod, qname, stats)
 
                 local honeyReward = 0
                 if type(qdef.Rewards) == "table" then
@@ -1390,8 +1409,7 @@ local function interactWithQuestNPCs()
     for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
         local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
         local npc = (okDef and qdef and qdef.NPC) or nil
-        local okComp, canComp = pcall(function() return qmod:CanComplete(aq.Name, stats) end)
-        if okComp and canComp then
+        if isQuestReady(qmod, aq.Name, stats) then
             state.status = "Сдача квеста: " .. tostring(aq.Name)
             state.reason = string.format("Сдаём выполненный квест %s (%s)", tostring(aq.Name), tostring(npc or "NPC"))
             fireEvent("CompleteQuest", aq.Name)
@@ -1450,6 +1468,46 @@ local function interactWithQuestNPCs()
             end
         end
     end
+end
+
+-- Which shop actually sells the item (workspace.Shops.<Shop>.Items.<Item>)
+local function findShopFor(itemName, fallback)
+    local shops = workspace:FindFirstChild("Shops")
+    if shops then
+        for _, sh in ipairs(shops:GetChildren()) do
+            local items = sh:FindFirstChild("Items")
+            if items and items:FindFirstChild(itemName) then
+                return sh.Name
+            end
+        end
+    end
+    return fallback
+end
+
+-- Basic Egg price from the game (it grows with bee count: 918,857 honey at 18 bees)
+local itemPackagesMod = nil
+local function getItemPackages()
+    if not itemPackagesMod then
+        local m = ReplicatedStorage:FindFirstChild("ItemPackages")
+        local ok, mod = pcall(require, m)
+        if ok and type(mod) == "table" then itemPackagesMod = mod end
+    end
+    return itemPackagesMod
+end
+
+-- Honey price of one item from ItemPackages.GetCost, or nil
+local function getItemHoneyCost(itemType, category, stats)
+    local mod = getItemPackages()
+    if not mod or type(mod.GetCost) ~= "function" then return nil end
+    local ok, cost = pcall(mod.GetCost, { Type = itemType, Category = category, Amount = 1 }, stats)
+    if ok and type(cost) == "table" and cost.Category == "Honey" then
+        return tonumber(cost.Amount)
+    end
+    return nil
+end
+
+local function getBasicEggCost(stats)
+    return getItemHoneyCost("Basic", "Eggs", stats)
 end
 
 -- Inventory lookup that tolerates naming differences ("Sunflower Seed" vs "SunflowerSeed")
@@ -1554,16 +1612,33 @@ local function feedBeesForQuests()
             local stats = getClientStats()
             local itemName, have = findInventoryItem(stats, ft.item)
 
-            if have < ft.remaining and BUYABLE_FOOD[ft.item] and pkgEvent then
+            if CONFIG.BuyQuestFood and have < ft.remaining and BUYABLE_FOOD[ft.item] and pkgEvent then
+                -- Purchases only go through standing at the shop (checked live: from afar the
+                -- remote returns true and nothing is bought)
                 local need = ft.remaining - have
-                state.status = "Покупка: " .. ft.item .. " x" .. need
-                state.reason = string.format("Квест %s (%s) просит покормить %s", ft.npc, ft.questName, ft.item)
-                pcall(function()
-                    pkgEvent:InvokeServer("Purchase", { Type = itemName, Category = "Eggs", Amount = need })
-                end)
-                task.wait(0.3)
-                stats = getClientStats()
-                itemName, have = findInventoryItem(stats, ft.item)
+                local unitCost = getItemHoneyCost(itemName, "Eggs", stats)
+                local honeyNow = (stats and tonumber(stats.Honey)) or 0
+                if unitCost and unitCost > 0 then
+                    need = math.min(need, math.floor(honeyNow * CONFIG.FoodBudgetFraction / unitCost))
+                end
+                local shopName = findShopFor(ft.item, "TreatShop")
+                local sh = workspace:FindFirstChild("Shops") and workspace.Shops:FindFirstChild(shopName)
+                local floorObj = sh and sh:FindFirstChild("Floor")
+                local floorPart = (floorObj and floorObj:IsA("ObjectValue") and floorObj.Value)
+                    or (sh and sh:FindFirstChildWhichIsA("BasePart", true))
+                if need > 0 and floorPart and floorPart:IsA("BasePart") then
+                    state.status = string.format("Покупка: %s x%d", ft.item, need)
+                    state.reason = string.format("Квест %s (%s): %s по %s мёда, бюджет %d%% мёда",
+                        ft.npc, ft.questName, ft.item, unitCost and formatNumber(unitCost) or "?", CONFIG.FoodBudgetFraction * 100)
+                    teleportTo(floorPart.CFrame)
+                    task.wait(0.6)
+                    pcall(function()
+                        pkgEvent:InvokeServer("Purchase", { Type = itemName, Category = "Eggs", Amount = need })
+                    end)
+                    task.wait(0.8)
+                    stats = getClientStats()
+                    itemName, have = findInventoryItem(stats, ft.item)
+                end
             end
 
             local amount = math.min(ft.remaining, have)
@@ -1608,9 +1683,25 @@ local function feedBeesForQuests()
                     end
                 end)
                 task.wait(0.4)
-                local _, haveAfter = findInventoryItem(getClientStats(), ft.item)
-                if ok and haveAfter < have then
+                task.wait(1.5)
+                local statsAfter = getClientStats()
+                local _, haveAfter = findInventoryItem(statsAfter, ft.item)
+                -- Did the quest counter move? (task index is the part of the key after '#')
+                local progressed = false
+                local qmod = getQuestsModule()
+                local ti = tonumber(string.match(ft.key, "#(%d+)$"))
+                if qmod and ti then
+                    local okP, prog = pcall(function() return qmod:Progress(ft.questName, statsAfter) end)
+                    local cur = okP and type(prog) == "table" and type(prog[ti]) == "table" and tonumber(prog[ti][2])
+                    progressed = cur ~= nil and cur > (ft.current or 0)
+                end
+                if ok and haveAfter < have and progressed then
                     fedAny = true
+                elseif ok and haveAfter < have then
+                    -- Item was spent but the quest did not count it: stop feeding this task for 30 min
+                    fedAny = true
+                    feedFailUntil[ft.key] = os.clock() + 1800
+                    state.reason = string.format("%s потрачен, но квест %s не засчитал — пауза 30 мин", itemName, ft.questName)
                 else
                     feedFailUntil[ft.key] = os.clock() + 120
                 end
@@ -1848,6 +1939,18 @@ local function autoBuyAndHatchBees()
         end
     end
     if #candidates == 0 then return end
+
+    -- Nothing to hatch and not enough honey for an egg: do not fly to the hive for nothing
+    local stats0 = getClientStats()
+    if getBasicEggCount() < 1 then
+        local eggCost = getBasicEggCost(stats0)
+        local honeyNow = (stats0 and tonumber(stats0.Honey)) or 0
+        if eggCost and honeyNow < eggCost then
+            state.reason = string.format("Basic Egg стоит %s, мёда %s — копим", formatNumber(eggCost), formatNumber(honeyNow))
+            return
+        end
+    end
+
     table.sort(candidates, function(a, b)
         if a.y ~= b.y then return a.y < b.y end
         return a.x < b.x
@@ -2066,19 +2169,6 @@ local function getGearPrice(g)
     return g.cost, {}, "table"
 end
 
--- Which shop actually sells the item (workspace.Shops.<Shop>.Items.<Item>)
-local function findShopFor(itemName, fallback)
-    local shops = workspace:FindFirstChild("Shops")
-    if shops then
-        for _, sh in ipairs(shops:GetChildren()) do
-            local items = sh:FindFirstChild("Items")
-            if items and items:FindFirstChild(itemName) then
-                return sh.Name
-            end
-        end
-    end
-    return fallback
-end
 
 -- Prints what prices were found (open the console with F9)
 local function dumpGearPrices()
@@ -2252,6 +2342,7 @@ local function autoBuyEquipment()
 end
 
 local mobSpawnerCooldownUntil = {}
+local mobTypeCooldownUntil = {}
 
 local function isSpawnerOnCooldown(sp, mtimes, srvNow)
     local untilClock = mobSpawnerCooldownUntil[sp.Name]
@@ -2432,7 +2523,10 @@ local function findReadyMobQuestTarget()
         for _, sp in ipairs(spawners:GetChildren()) do
             local mtObj = sp:FindFirstChild("MonsterType")
             local mtype = mtObj and tostring(mtObj.Value)
-            if mtype and needed[mtype] and not isDeadlyMob(mtype) and not isSpawnerOnCooldown(sp, mtimes, srvNow) then
+            local typeCd = mtype and mobTypeCooldownUntil[mtype]
+            if mtype and needed[mtype] and not isDeadlyMob(mtype) and not (typeCd and os.clock() < typeCd)
+                and not isSpawnerOnCooldown(sp, mtimes, srvNow)
+            then
                 local lastKill = tonumber(mtimes[sp.Name]) or 0
                 local zoneObj = sp:FindFirstChild("Zone") or sp:FindFirstChild("Territory")
                 local targetPart = zoneObj and zoneObj.Value
@@ -2553,6 +2647,8 @@ local function huntMobQuestStep(mobTarget)
         local leaveReason = checkMustLeaveField(mobTarget.fieldName, threats, h)
         if leaveReason then
             mobSpawnerCooldownUntil[mobTarget.spawnerName] = os.clock() + CONFIG.FieldAvoidSeconds
+            -- This mob type hurts too much for the current hive: leave its quests alone for 10 min
+            mobTypeCooldownUntil[mobTarget.monsterType] = os.clock() + 600
             retreatToHive(leaveReason)
             break
         end
@@ -2726,8 +2822,7 @@ local function farmFieldStep()
             if stats and qmod then
                 local readyToTurnIn = false
                 for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
-                    local okC, canC = pcall(function() return qmod:CanComplete(aq.Name, stats) end)
-                    if okC and canC then
+                    if isQuestReady(qmod, aq.Name, stats) then
                         readyToTurnIn = true
                         break
                     end
