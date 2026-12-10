@@ -893,6 +893,47 @@ local function getFieldMonsterTimers(fieldPart)
     return readyCount, minLeft, table.concat(names, ", ")
 end
 
+-- Flat distance from point p to segment a-b
+local function distToSegmentFlat(p, a, b)
+    local pf = Vector3.new(p.X, 0, p.Z)
+    local af = Vector3.new(a.X, 0, a.Z)
+    local bf = Vector3.new(b.X, 0, b.Z)
+    local ab = bf - af
+    local len2 = ab:Dot(ab)
+    if len2 < 1e-4 then
+        return (pf - af).Magnitude
+    end
+    local t = math.clamp((pf - af):Dot(ab) / len2, 0, 1)
+    return (pf - (af + ab * t)).Magnitude
+end
+
+-- Hitbox size per mob model (cached): half of the widest horizontal extent
+local mobRadiusCache = setmetatable({}, { __mode = "k" })
+
+local function getMobRadius(m, rootPart)
+    local cached = mobRadiusCache[m]
+    if cached then return cached end
+    local r = 3
+    local ok, size = pcall(function()
+        if m:IsA("Model") then return m:GetExtentsSize() end
+        return rootPart.Size
+    end)
+    if ok and size then
+        r = math.clamp(math.max(size.X, size.Z) * 0.5, 2, 30)
+    end
+    mobRadiusCache[m] = r
+    return r
+end
+
+-- How far point pt is from a mob's attack zone: current body, predicted body and the lunge path between them,
+-- minus the extra size of big mobs. Normalized so that a small mob (radius 3) gives plain center distance.
+local function threatClearance(pt, th)
+    local d1 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.pos.X, 0, th.pos.Z)).Magnitude
+    local d2 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.predPos.X, 0, th.predPos.Z)).Magnitude
+    local d3 = distToSegmentFlat(pt, th.pos, th.lungePos)
+    return math.min(d1, d2, d3) - th.pad
+end
+
 local function getFieldThreats(fieldPart, playerPos, prevMobPositions, dt)
     local monsters = workspace:FindFirstChild("Monsters")
     if not monsters or not fieldPart then return {} end
@@ -923,6 +964,14 @@ local function getFieldThreats(fieldPart, playerPos, prevMobPositions, dt)
                 -- Speed component directed at the player (positive = mob is charging us)
                 local toPlayer = pFlat - mFlat
                 local closing = (toPlayer.Magnitude > 0.1) and velFlat:Dot(toPlayer.Unit) or 0
+                -- Big mobs (Rhino, Mantis, Werewolf...) hit much farther than their center point
+                local radius = getMobRadius(m, mRoot)
+                local pad = math.max(0, radius - 3) + 2
+                -- Where the mob ends up if it keeps charging for 1.1 s (attack lunge)
+                local lungePos = mPos + velFlat * 1.1
+                local lungeDist = distToSegmentFlat(pFlat, mPos, lungePos)
+                dist = dist - pad
+                predDist = math.min(predDist, lungeDist) - pad
 
                 table.insert(threats, {
                     model = m,
@@ -934,6 +983,9 @@ local function getFieldThreats(fieldPart, playerPos, prevMobPositions, dt)
                     dist = dist,
                     predDist = predDist,
                     closing = closing,
+                    radius = radius,
+                    pad = pad,
+                    lungePos = lungePos,
                 })
             end
         end
@@ -949,33 +1001,21 @@ local function isNearThreat(pos, threats, safeRadius)
     if not threats or #threats == 0 then return false end
     local pFlat = Vector3.new(pos.X, 0, pos.Z)
     for _, th in ipairs(threats) do
-        local mFlat = Vector3.new(th.pos.X, 0, th.pos.Z)
-        local predFlat = Vector3.new(th.predPos.X, 0, th.predPos.Z)
-        if (pFlat - mFlat).Magnitude < safeRadius or (pFlat - predFlat).Magnitude < safeRadius then
+        if threatClearance(pFlat, th) < safeRadius then
             return true
         end
     end
     return false
 end
 
--- Flat distance from point p to segment a-b
-local function distToSegmentFlat(p, a, b)
-    local pf = Vector3.new(p.X, 0, p.Z)
-    local af = Vector3.new(a.X, 0, a.Z)
-    local bf = Vector3.new(b.X, 0, b.Z)
-    local ab = bf - af
-    local len2 = ab:Dot(ab)
-    if len2 < 1e-4 then
-        return (pf - af).Magnitude
-    end
-    local t = math.clamp((pf - af):Dot(ab) / len2, 0, 1)
-    return (pf - (af + ab * t)).Magnitude
-end
-
 -- True if the straight run from a to b does not pass near any mob (current or predicted position)
 local function isPathSafe(a, b, threats, radius)
     for _, th in ipairs(threats or {}) do
-        if distToSegmentFlat(th.pos, a, b) < radius or distToSegmentFlat(th.predPos, a, b) < radius then
+        local r = radius + th.pad
+        if distToSegmentFlat(th.pos, a, b) < r
+            or distToSegmentFlat(th.predPos, a, b) < r
+            or distToSegmentFlat(th.lungePos, a, b) < r
+        then
             return false
         end
     end
@@ -1002,11 +1042,13 @@ local function computeDodgePoint(fieldPart, playerPos, threats)
                 local pt = fieldCF:PointToWorldSpace(Vector3.new(rel.X, 2, rel.Z))
                 local minD = math.huge
                 for _, th in ipairs(threats) do
-                    local d1 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.pos.X, 0, th.pos.Z)).Magnitude
-                    local d2 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.predPos.X, 0, th.predPos.Z)).Magnitude
-                    minD = math.min(minD, d1, d2)
+                    minD = math.min(minD, threatClearance(pt, th))
                 end
                 local score = math.min(minD, 45)
+                -- Never pick a point inside or right next to a hitbox
+                if minD < 10 then
+                    score -= 60
+                end
                 if not isPathSafe(playerPos, pt, threats, 8) then
                     score -= 30
                 end
@@ -1746,54 +1788,41 @@ end
 
 local lastMobTpAt = 0
 
-local function findSafeBehindMobPoint(fieldPart, threats, primaryThreat)
+-- Searches a grid over the whole field for the point farthest from every mob hitbox
+-- (including predicted lunge paths). Returns nil if no point is clear enough.
+local function findSafeTpPoint(fieldPart, threats, playerPos)
     local fieldCF = fieldPart.CFrame
     local maxX = math.max(4, fieldPart.Size.X * 0.5 - 5)
     local maxZ = math.max(4, fieldPart.Size.Z * 0.5 - 5)
+    local step = math.max(5, math.min(maxX, maxZ) / 5)
 
-    local look = primaryThreat.look or Vector3.new(0, 0, 1)
-    local backFlat = Vector3.new(-look.X, 0, -look.Z)
-    if backFlat.Magnitude < 0.05 then
-        backFlat = Vector3.new(0, 0, -1)
-    else
-        backFlat = backFlat.Unit
-    end
-
-    local candidates = {}
-    -- Приоритетные точки за спиной атакующего моба (0°, ±35°, ±70°)
-    for _, angDeg in ipairs({ 0, 35, -35, 70, -70, 110, -110, 150, -150, 180 }) do
-        local rad = math.rad(angDeg)
-        local dir = Vector3.new(
-            backFlat.X * math.cos(rad) - backFlat.Z * math.sin(rad),
-            0,
-            backFlat.X * math.sin(rad) + backFlat.Z * math.cos(rad)
-        )
-        for _, dist in ipairs({ 16, 22, 28 }) do
-            local p = primaryThreat.pos + dir * dist
-            table.insert(candidates, { pos = p, behindBonus = (math.abs(angDeg) <= 70) and 4 or 0 })
-        end
-    end
-
-    local bestPos = nil
-    local bestScore = -1
-    for _, cand in ipairs(candidates) do
-        local rel = fieldCF:PointToObjectSpace(cand.pos)
-        if math.abs(rel.X) <= maxX and math.abs(rel.Z) <= maxZ then
-            local clamped = fieldCF:PointToWorldSpace(Vector3.new(rel.X, 3, rel.Z))
+    local bestPos, bestScore = nil, -math.huge
+    for x = -maxX, maxX + 0.01, step do
+        for z = -maxZ, maxZ + 0.01, step do
+            local pt = fieldCF:PointToWorldSpace(Vector3.new(x, 3, z))
             local minD = math.huge
             for _, th in ipairs(threats) do
-                local d1 = (Vector3.new(clamped.X, 0, clamped.Z) - Vector3.new(th.pos.X, 0, th.pos.Z)).Magnitude
-                local d2 = (Vector3.new(clamped.X, 0, clamped.Z) - Vector3.new(th.predPos.X, 0, th.predPos.Z)).Magnitude
-                minD = math.min(minD, d1, d2)
+                minD = math.min(minD, threatClearance(pt, th))
+                -- Do not land in front of a mob (where it is looking/charging)
+                local toPt = Vector3.new(pt.X - th.pos.X, 0, pt.Z - th.pos.Z)
+                if toPt.Magnitude > 0.1 then
+                    local look = Vector3.new(th.look.X, 0, th.look.Z)
+                    if look.Magnitude > 0.1 and look.Unit:Dot(toPt.Unit) > 0.6 then
+                        minD -= 8
+                    end
+                end
             end
-            local score = minD + cand.behindBonus
-            if score > bestScore then
-                bestScore = score
-                bestPos = clamped
+            if minD >= 18 then
+                local edge = math.min(maxX - math.abs(x), maxZ - math.abs(z))
+                local score = math.min(minD, 50) + math.min(edge, 10) * 0.5
+                -- Slight preference for nearby points so bees and tokens stay close
+                score -= (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(playerPos.X, 0, playerPos.Z)).Magnitude * 0.05
+                if score > bestScore then
+                    bestScore, bestPos = score, pt
+                end
             end
         end
     end
-
     return bestPos
 end
 
@@ -1814,7 +1843,7 @@ local function tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, isDang
     end
     if not attacking then return false end
 
-    local safePt = findSafeBehindMobPoint(fieldPart, threats, dangerous)
+    local safePt = findSafeTpPoint(fieldPart, threats, r.Position)
     if safePt then
         lastMobTpAt = now
         pcall(function()
@@ -1822,6 +1851,7 @@ local function tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, isDang
             r.AssemblyAngularVelocity = Vector3.zero
         end)
         r.CFrame = CFrame.new(safePt.X, fieldPart.Position.Y + 3, safePt.Z)
+        lastDodgeDir = nil
         return true
     end
     return false
