@@ -426,6 +426,27 @@ local function getClientStats()
     return nil
 end
 
+-- Quest progress from ClientStatCache goes stale: fed Treats count on the server, but the
+-- client only sees them after a rejoin (confirmed live: cache said 40/250, after rejoin 61/250).
+-- RetrievePlayerStats returns the server's current copy; it is used for everything quest-related.
+local serverStatsCache, serverStatsAt = nil, 0
+local function getQuestStats(maxAge)
+    maxAge = maxAge or 5
+    if serverStatsCache and os.clock() - serverStatsAt < maxAge then
+        return serverStatsCache
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local remote = events and events:FindFirstChild("RetrievePlayerStats")
+    if remote and remote:IsA("RemoteFunction") then
+        local ok, st = pcall(function() return remote:InvokeServer() end)
+        if ok and type(st) == "table" and type(st.Quests) == "table" then
+            serverStatsCache, serverStatsAt = st, os.clock()
+            return st
+        end
+    end
+    return getClientStats()
+end
+
 -- Quests:CanComplete sometimes throws "require can not be used during the parallel phase"
 -- (seen in the live game). When it does, decide from Progress: every task at fraction >= 1.
 local function isQuestReady(qmod, qname, stats)
@@ -550,7 +571,7 @@ local function scanActiveQuests()
     local questTargets = {}
     local mobQuestTargets = {}
     local feedTargets = {}
-    local stats = getClientStats()
+    local stats = getQuestStats()
     local qmod = getQuestsModule()
 
     if stats and qmod and type(stats.Quests) == "table" and type(stats.Quests.Active) == "table" then
@@ -1400,7 +1421,7 @@ local function convertPollenAtHive()
 end
 
 local function interactWithQuestNPCs()
-    local stats = getClientStats()
+    local stats = getQuestStats(0)
     local qmod = getQuestsModule()
     if not stats or not qmod then return end
 
@@ -1425,7 +1446,7 @@ local function interactWithQuestNPCs()
 
     if completedAny then
         task.wait(0.35)
-        stats = getClientStats() or stats
+        stats = getQuestStats(0) or stats
         activeNpcs = {}
         for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
             local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
@@ -1684,8 +1705,8 @@ local function feedBeesForQuests()
                 end)
                 task.wait(0.4)
                 task.wait(1.5)
-                local statsAfter = getClientStats()
-                local _, haveAfter = findInventoryItem(statsAfter, ft.item)
+                local _, haveAfter = findInventoryItem(getClientStats(), ft.item)
+                local statsAfter = getQuestStats(0)
                 -- Did the quest counter move? (task index is the part of the key after '#')
                 local progressed = false
                 local qmod = getQuestsModule()
@@ -2817,7 +2838,7 @@ local function farmFieldStep()
         local now = os.clock()
         if now - lastQuestCheck >= 5 then
             lastQuestCheck = now
-            local stats = getClientStats()
+            local stats = getQuestStats()
             local qmod = getQuestsModule()
             if stats and qmod then
                 local readyToTurnIn = false
