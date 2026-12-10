@@ -1,0 +1,2533 @@
+-- BSS Fuzzy Alt Auto-Progression (по гайду /home/bound/Desktop/bss/FUZZY_ALT_GUIDE.md)
+-- Телепорт между полями/ульем/NPC + быстрый мувмент для сбора токенов на поле
+-- Оценка аккаунта при старте + GUI со статусом и переключателем развития
+-- Anti-AFK: left mouse click on Player.Idled + every 15 minutes
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+    and game:GetService("VirtualInputManager") or nil
+
+local player = Players.LocalPlayer
+if not player then
+    return "error: LocalPlayer not found"
+end
+
+-- Остановка предыдущей копии скрипта при повторном запуске
+if _G.BSS_FuzzyAlt and type(_G.BSS_FuzzyAlt.Destroy) == "function" then
+    pcall(_G.BSS_FuzzyAlt.Destroy)
+end
+
+--------------------------------------------------------------------------------
+-- КОНФИГУРАЦИЯ И БАЗА ДАННЫХ ПО ГАЙДУ FUZZY_ALT_GUIDE.md
+--------------------------------------------------------------------------------
+local CONFIG = {
+    FieldWalkSpeed = 70,          -- скорость бега по полю за токенами
+    NormalWalkSpeed = 32,         -- базовая скорость вне фарма
+    BackpackFillThreshold = 0.94, -- при каком % заполнения рюкзака лететь на улей
+    TokenSearchRadius = 95,       -- радиус поиска токенов от центра поля
+    PreferBlueOnMidgame = true,   -- приоритет синих полей на этапе Bubble/Diamond Mask
+    AntiAfkInterval = 15 * 60,    -- anti-AFK click interval, seconds
+}
+
+-- Все 23 поля и минимальное количество пчел для входа (из fields/README.md)
+local FIELDS = {
+    { name = "Sunflower Field",     bees = 0,  color = "Mixed" },
+    { name = "Dandelion Field",     bees = 0,  color = "White" },
+    { name = "Mushroom Field",      bees = 0,  color = "Red"   },
+    { name = "Blue Flower Field",   bees = 0,  color = "Blue"  },
+    { name = "Clover Field",        bees = 0,  color = "Mixed" },
+    { name = "Spider Field",        bees = 5,  color = "White" },
+    { name = "Bamboo Field",        bees = 5,  color = "Blue"  },
+    { name = "Strawberry Field",    bees = 5,  color = "Red"   },
+    { name = "Pineapple Patch",     bees = 10, color = "White" },
+    { name = "Stump Field",         bees = 10, color = "Blue"  },
+    { name = "Cactus Field",        bees = 15, color = "Mixed" },
+    { name = "Pumpkin Patch",       bees = 15, color = "White" },
+    { name = "Pine Tree Forest",    bees = 15, color = "Blue"  },
+    { name = "Rose Field",          bees = 15, color = "Red"   },
+    { name = "Mountain Top Field",  bees = 25, color = "Mixed" },
+    { name = "Coconut Field",       bees = 35, color = "White" },
+    { name = "Pepper Patch",        bees = 35, color = "Red"   },
+}
+
+-- Оптимальные цепочки покупок (раздел 3 FUZZY_ALT_GUIDE.md)
+local UPGRADE_CHAINS = {
+    Tools = {
+        "Scooper", "Rake", "Magnet", "Vacuum", "Super-Scooper",
+        "Honey Dipper", "Golden Rake", "Porcelain Dipper", "Petal Wand"
+    },
+    Bags = {
+        "Pouch", "Jar", "Backpack", "Canister", "Mega-Jug",
+        "Compressor", "Elite Barrel", "Port-O-Hive", "Porcelain Port-O-Hive"
+    },
+    Masks = {
+        "Helmet", "Propeller Hat", "Beekeeper's Mask",
+        "Honey Mask", "Bubble Mask", "Diamond Mask"
+    },
+    Belts = {
+        "Belt Pocket", "Belt Bag", "Mondo Belt Bag", "Honeycomb Belt", "Petal Belt"
+    },
+    Boots = {
+        "Basic Boots", "Hiking Boots", "Beekeeper's Boots"
+    },
+}
+
+-- Стартовые промокоды БЕЗ сгорающих бустов (раздел 1.1 FUZZY_ALT_GUIDE.md)
+local SAFE_STARTER_CODES = {
+    "38217", "Bopmaster", "Connoisseur", "Crawlers",
+    "Roof", "Wax", "Nectar", "GumdropsForScience", "BeesBuzz123"
+}
+
+-- Приоритет квестовых NPC по фазам
+local QUEST_NPC_PRIORITY = {
+    { name = "Mother Bear",  minBees = 0,  note = "Star Egg #10, Star Treat #14" },
+    { name = "Black Bear",   minBees = 0,  note = "Silver #6, Gold #15, Diamond #35, Mythic #75" },
+    { name = "Panda Bear",   minBees = 0,  note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
+    { name = "Science Bear", minBees = 0,  note = "+5% Convert/квест, Translators #21/#26/#31" },
+    { name = "Dapper Bear",  minBees = 10, note = "Diamond Egg #10, Beequip Case, Mythic #15" },
+    { name = "Polar Bear",   minBees = 15, note = "Polar Power нон-стоп (30-50+ стаков)" },
+    { name = "Brown Bear",   minBees = 0,  note = "Diamond Egg #75, Mythic #100" },
+    { name = "Onett",        minBees = 30, note = "Star Journey #1-5 -> Star Treat" },
+    { name = "Spirit Bear",  minBees = 35, note = "Spirit Petals #10/#20/#30" },
+}
+
+--------------------------------------------------------------------------------
+-- СОСТОЯНИЕ СКРИПТА
+--------------------------------------------------------------------------------
+local state = {
+    alive = true,
+    running = false, -- переключатель развития (ON/OFF в GUI)
+    status = "Ожидание оценки...",
+    reason = "Оценка прогресса аккаунта при входе",
+    phase = "Не определена",
+    assessment = {
+        honey = 0,
+        pollen = 0,
+        capacity = 0,
+        beeCount = 0,
+        maxSlots = 0,
+        giftedCount = 0,
+        fuzzyCount = 0,
+        tool = "Неизвестно",
+        bag = "Неизвестно",
+        mask = "Нет / Неизвестно",
+        nextGoal = "Оценка...",
+        activeQuests = {},
+        questSummary = "Не считано",
+        hive = nil,
+    },
+    targetField = nil,
+    codesRedeemed = false,
+}
+
+--------------------------------------------------------------------------------
+-- УТИЛИТЫ ДЛЯ ПЕРСОНАЖА, УЛЬЯ И ТЕЛЕПОРТА
+--------------------------------------------------------------------------------
+local function getCharacter()
+    local char = player.Character
+    if not char then return nil, nil, nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return char, root, hum
+end
+
+local function formatNumber(n)
+    n = tonumber(n) or 0
+    if n >= 1e12 then return string.format("%.2fT", n / 1e12) end
+    if n >= 1e9 then return string.format("%.2fB", n / 1e9) end
+    if n >= 1e6 then return string.format("%.2fM", n / 1e6) end
+    if n >= 1e3 then return string.format("%.1fK", n / 1e3) end
+    return tostring(math.floor(n))
+end
+
+local function teleportTo(cf)
+    local _, root, _ = getCharacter()
+    if not root then return false end
+    pcall(function()
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
+    root.CFrame = cf + Vector3.new(0, 4, 0)
+    return true
+end
+
+local function getEventsFolder()
+    return ReplicatedStorage:FindFirstChild("Events")
+end
+
+local function fireEvent(name, ...)
+    local events = getEventsFolder()
+    if not events then return false end
+    local remote = events:FindFirstChild(name)
+    if not remote then return false end
+    local args = { ... }
+    local ok = pcall(function()
+        if remote:IsA("RemoteEvent") then
+            remote:FireServer(table.unpack(args))
+        elseif remote:IsA("RemoteFunction") then
+            remote:InvokeServer(table.unpack(args))
+        end
+    end)
+    return ok
+end
+
+local function findPlayerHive()
+    local honeycombs = workspace:FindFirstChild("Honeycombs")
+    if not honeycombs then return nil end
+
+    for _, hive in ipairs(honeycombs:GetChildren()) do
+        local owner = hive:FindFirstChild("Owner")
+        if owner and owner:IsA("ObjectValue") and owner.Value == player then
+            return hive
+        end
+    end
+    return nil
+end
+
+local function getHiveCFrame(hive)
+    if not hive then return nil end
+    local spawnPos = hive:FindFirstChild("SpawnPos")
+    if spawnPos then
+        if spawnPos:IsA("CFrameValue") then return spawnPos.Value end
+        if spawnPos:IsA("BasePart") then return spawnPos.CFrame end
+    end
+    if hive:IsA("Model") and hive.PrimaryPart then
+        return hive.PrimaryPart.CFrame
+    end
+    local part = hive:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.CFrame or nil
+end
+
+local function getActivateButton()
+    local pgui = player:FindFirstChild("PlayerGui")
+    if not pgui then return nil end
+    local sg = pgui:FindFirstChild("ScreenGui")
+    if not sg then return nil end
+    return sg:FindFirstChild("ActivateButton", true)
+end
+
+local function waitForActivateButton(timeout)
+    local deadline = os.clock() + (timeout or 2.5)
+    while os.clock() < deadline and state.alive do
+        local btn = getActivateButton()
+        if btn and btn:IsA("GuiObject") and btn.Visible then
+            return btn
+        end
+        task.wait(0.08)
+    end
+    return nil
+end
+
+local function pressKeyE()
+    if not VirtualInputManager then return false end
+    return pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.08)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end)
+end
+
+local function clickAt(x, y)
+    if not VirtualInputManager then return false end
+    return pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.04)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+
+local function tryPressActivateButton()
+    local btn = getActivateButton()
+    if btn and btn:IsA("GuiButton") and btn.Visible then
+        pressKeyE()
+        local pos = btn.AbsolutePosition
+        local sz = btn.AbsoluteSize
+        clickAt(pos.X + sz.X * 0.5, pos.Y + sz.Y * 0.5)
+    end
+end
+
+local function claimFreeHiveIfNeeded()
+    local existing = findPlayerHive()
+    if existing then return existing end
+
+    local honeycombs = workspace:FindFirstChild("Honeycombs")
+    if not honeycombs then return nil end
+
+    for _, hive in ipairs(honeycombs:GetChildren()) do
+        local owner = hive:FindFirstChild("Owner")
+        if owner and owner:IsA("ObjectValue") and owner.Value == nil then
+            local pos = getHiveCFrame(hive)
+            if pos then
+                state.status = "Захват улья..."
+                state.reason = "У аккаунта ещё нет улья — занимаем свободный улей (" .. hive.Name .. ")"
+                local _, root, _ = getCharacter()
+                if root then
+                    pcall(function()
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.AssemblyAngularVelocity = Vector3.zero
+                    end)
+                    root.CFrame = pos + Vector3.new(0, 2, 0)
+                end
+
+                -- Занимаем улей напрямую через ClaimHive:FireServer(idVal)
+                local hiveId = hive:FindFirstChild("HiveID")
+                local idVal = (hiveId and hiveId.Value) or tonumber(string.match(hive.Name, "%d+")) or 1
+                task.wait(0.25)
+                for _ = 1, 3 do
+                    fireEvent("ClaimHive", idVal)
+                    task.wait(0.45)
+                    local claimed = findPlayerHive()
+                    if claimed then return claimed end
+                    pressKeyE()
+                    task.wait(0.35)
+                    claimed = findPlayerHive()
+                    if claimed then return claimed end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------------
+-- СКАНИРОВАНИЕ И ОЦЕНКА ПРОГРЕССА АККАУНТА
+--------------------------------------------------------------------------------
+local function readStats()
+    local honey, pollen, capacity = 0, 0, 0
+    local coreStats = player:FindFirstChild("CoreStats")
+    if coreStats then
+        local h = coreStats:FindFirstChild("Honey")
+        local p = coreStats:FindFirstChild("Pollen")
+        local c = coreStats:FindFirstChild("Capacity")
+        if h then honey = h.Value end
+        if p then pollen = p.Value end
+        if c then capacity = c.Value end
+    end
+    return honey, pollen, capacity
+end
+
+local function scanHive()
+    local hive = findPlayerHive()
+    local beeCount, maxSlots, giftedCount, fuzzyCount = 0, 0, 0, 0
+    if hive then
+        local cells = hive:FindFirstChild("Cells")
+        if cells then
+            for _, cell in ipairs(cells:GetChildren()) do
+                maxSlots += 1
+                local beeType = cell:FindFirstChild("BeeType")
+                local cellType = cell:FindFirstChild("CellType")
+                local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+                if bName ~= "" and bName ~= "Empty" then
+                    beeCount += 1
+                    if string.find(string.lower(bName), "fuzzy") then
+                        fuzzyCount += 1
+                    end
+                end
+                local gifted = cell:FindFirstChild("Gifted")
+                if gifted and gifted:IsA("BoolValue") and gifted.Value then
+                    giftedCount += 1
+                end
+            end
+        end
+    end
+    -- Fallback через leaderstats / PlayerGui если улей ещё не заклеймлен
+    if beeCount == 0 then
+        local ls = player:FindFirstChild("leaderstats")
+        if ls then
+            local beesVal = ls:FindFirstChild("Bees")
+            if beesVal then beeCount = tonumber(beesVal.Value) or 0 end
+        end
+    end
+    return hive, beeCount, maxSlots, giftedCount, fuzzyCount
+end
+
+local function scanEquipment()
+    local tool, bag, mask = "Нет", "Нет", "Нет"
+    local char = player.Character
+
+    local function checkContainer(container)
+        if not container then return end
+        for _, item in ipairs(container:GetChildren()) do
+            local n = item.Name
+            for _, tName in ipairs(UPGRADE_CHAINS.Tools) do
+                if n == tName then tool = n end
+            end
+            for _, bName in ipairs(UPGRADE_CHAINS.Bags) do
+                if n == bName then bag = n end
+            end
+            for _, mName in ipairs(UPGRADE_CHAINS.Masks) do
+                if n == mName then mask = n end
+            end
+            if item:IsA("Tool") and tool == "Нет" then
+                tool = n
+            end
+        end
+    end
+
+    checkContainer(char)
+    checkContainer(player:FindFirstChild("Backpack"))
+
+    -- Доп. проверка аксессуаров / GUI
+    if char then
+        for _, acc in ipairs(char:GetChildren()) do
+            if acc:IsA("Accessory") then
+                for _, mName in ipairs(UPGRADE_CHAINS.Masks) do
+                    if string.find(acc.Name, mName, 1, true) then mask = mName end
+                end
+                for _, bName in ipairs(UPGRADE_CHAINS.Bags) do
+                    if string.find(acc.Name, bName, 1, true) then bag = bName end
+                end
+            end
+        end
+    end
+
+    return tool, bag, mask
+end
+
+local cachedStatMod, cachedQuestsMod, cachedBadgesMod
+
+local function getClientStats()
+    if not cachedStatMod then
+        local m = ReplicatedStorage:FindFirstChild("ClientStatCache")
+        if m then
+            local ok, mod = pcall(require, m)
+            if ok then cachedStatMod = mod end
+        end
+    end
+    if cachedStatMod then
+        local ok, st = pcall(function() return cachedStatMod:Get() end)
+        if ok and type(st) == "table" then return st end
+    end
+    return nil
+end
+
+local function getQuestsModule()
+    if not cachedQuestsMod then
+        local m = ReplicatedStorage:FindFirstChild("Quests")
+        if m then
+            local ok, mod = pcall(require, m)
+            if ok then cachedQuestsMod = mod end
+        end
+    end
+    return cachedQuestsMod
+end
+
+local function getBadgesModule()
+    if not cachedBadgesMod then
+        local m = ReplicatedStorage:FindFirstChild("Badges")
+        if m then
+            local ok, mod = pcall(require, m)
+            if ok then cachedBadgesMod = mod end
+        end
+    end
+    return cachedBadgesMod
+end
+
+local function claimReadyBadges()
+    local bmod = getBadgesModule()
+    local stats = getClientStats()
+    if not bmod or not stats then return 0 end
+
+    local okSets, sets = pcall(function() return bmod:GetOrderedSets() end)
+    if not okSets or type(sets) ~= "table" then return 0 end
+
+    local before = {}
+    for k, v in pairs(stats.Badges or {}) do
+        before[k] = tonumber(v) or 0
+    end
+
+    for _, setData in ipairs(sets) do
+        local sname = type(setData) == "table" and (setData.Name or setData.ID) or tostring(setData)
+        if sname and sname ~= "" then
+            -- CheckIfSetIsReadyToCollect может возвращать false для Playtime, но серверный BadgeEvent:FireServer("Collect", sname) забирает корректно
+            fireEvent("BadgeEvent", "Collect", sname)
+        end
+    end
+
+    task.wait(0.25)
+    local afterStats = getClientStats()
+    local claimed = 0
+    if afterStats and type(afterStats.Badges) == "table" then
+        for k, v in pairs(afterStats.Badges) do
+            if (tonumber(v) or 0) > (before[k] or 0) then
+                claimed += 1
+                state.status = "Награда за бейдж: " .. tostring(k)
+                state.reason = "Автосбор бейджика (" .. tostring(k) .. " -> тир " .. tostring(v) .. ")"
+            end
+        end
+    end
+    return claimed
+end
+
+local function scanActiveQuests()
+    local activeQuests = {}
+    local questTargets = {}
+    local mobQuestTargets = {}
+    local stats = getClientStats()
+    local qmod = getQuestsModule()
+
+    if stats and qmod and type(stats.Quests) == "table" and type(stats.Quests.Active) == "table" then
+        for _, aq in ipairs(stats.Quests.Active) do
+            local qname = aq.Name
+            local okDef, qdef = pcall(function() return qmod:Get(qname) end)
+            if okDef and type(qdef) == "table" then
+                local npc = qdef.NPC or "NPC"
+                local okProg, prog = pcall(function() return qmod:Progress(qname, stats) end)
+                local okComp, canComplete = pcall(function() return qmod:CanComplete(qname, stats) end)
+                canComplete = okComp and canComplete or false
+
+                local honeyReward = 0
+                if type(qdef.Rewards) == "table" then
+                    for _, rew in ipairs(qdef.Rewards) do
+                        if rew.Category == "Honey" and tonumber(rew.Amount) then
+                            honeyReward += tonumber(rew.Amount)
+                        end
+                    end
+                end
+
+                local summaryParts = {}
+                if type(qdef.Tasks) == "table" then
+                    for ti, t in ipairs(qdef.Tasks) do
+                        local p = (okProg and type(prog) == "table") and prog[ti] or nil
+                        local frac = (type(p) == "table" and tonumber(p[1])) or 0
+                        local curVal = (type(p) == "table" and tonumber(p[2])) or 0
+                        local done = frac >= 1
+                        if not done and t.Type == "Collect Pollen" then
+                            table.insert(questTargets, {
+                                npc = npc,
+                                questName = qname,
+                                zone = t.Zone,
+                                color = t.Color,
+                                amount = tonumber(t.Amount) or 0,
+                                current = curVal,
+                                honeyReward = honeyReward,
+                            })
+                            local tag = t.Zone or (t.Color and (t.Color .. " Pollen")) or "Pollen"
+                            table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(t.Amount or 0)))
+                        elseif not done and t.Type == "Defeat Monsters" and t.MonsterType then
+                            table.insert(mobQuestTargets, {
+                                npc = npc,
+                                questName = qname,
+                                monsterType = t.MonsterType,
+                                amount = tonumber(t.Amount) or 0,
+                                current = curVal,
+                            })
+                            table.insert(summaryParts, string.format("%s %d/%d", t.MonsterType, curVal, t.Amount or 0))
+                        end
+                    end
+                end
+
+                if canComplete then
+                    table.insert(questTargets, {
+                        npc = npc,
+                        questName = qname,
+                        canComplete = true,
+                        honeyReward = honeyReward,
+                    })
+                    table.insert(activeQuests, string.format("%s: %s [ГОТОВ!]", npc, qname))
+                elseif #summaryParts > 0 then
+                    table.insert(activeQuests, string.format("%s: %s (%s)", npc, qname, table.concat(summaryParts, ", ")))
+                else
+                    table.insert(activeQuests, string.format("%s: %s", npc, qname))
+                end
+            end
+        end
+        return activeQuests, questTargets, mobQuestTargets
+    end
+
+    -- Fallback: чтение из GUI, если модули еще не прогрузились
+    local pgui = player:FindFirstChild("PlayerGui")
+    local screenGui = pgui and pgui:FindFirstChild("ScreenGui")
+    if screenGui then
+        for _, desc in ipairs(screenGui:GetDescendants()) do
+            if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" then
+                local txt = desc.Text
+                for _, npc in ipairs(QUEST_NPC_PRIORITY) do
+                    if string.find(txt, npc.name, 1, true) and #txt < 120 then
+                        table.insert(activeQuests, txt)
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return activeQuests, questTargets, mobQuestTargets
+end
+
+local function determinePhaseAndNextGoal(a)
+    local bees = a.beeCount
+    local phase, nextGoal
+
+    if bees < 15 then
+        phase = "Фаза 1: Старт (0-15 пчел)"
+        if a.tool == "Scooper" or a.tool == "Rake" then
+            nextGoal = "Апгрейд палки -> Magnet/Super-Scooper + Black/Mother/Panda Bear"
+        elseif bees < 10 then
+            nextGoal = "Добить 10 пчел (Basic Eggs) -> открыть Dapper Bear"
+        else
+            nextGoal = "15 пчел + Golden Rake/Port-O-Hive; Gold Eggs беречь на Honey Mask!"
+        end
+    elseif bees < 35 then
+        phase = "Фаза 2: Мидгейм (15-35 пчел)"
+        if a.mask ~= "Honey Mask" and a.mask ~= "Bubble Mask" and a.mask ~= "Diamond Mask" then
+            nextGoal = "Porcelain Dipper/Port-O-Hive + Honey Mask (5 Gold Eggs) + Polar Bear нон-стоп"
+        elseif bees < 25 then
+            nextGoal = "Слоты до 25-30 + Black/Panda/Science Bear (Translators -> Bucko)"
+        else
+            nextGoal = "Слоты 26-35 (692M) + забрать Diamond Egg под Onett (30 пчел)"
+        end
+    elseif bees < 45 or a.mask ~= "Diamond Mask" then
+        phase = "Фаза 3: Зона 35+ и путь к SSA"
+        if a.mask ~= "Diamond Mask" then
+            nextGoal = "Скрафтить Diamond Mask + пройти Spirit Bear #10/#20 + Onett #5"
+        else
+            nextGoal = "40-45 слотов + 29 одаренных обычных -> открыть Star Eggs -> SSA (Guiding Star)"
+        end
+    else
+        phase = "Финал: Fuzzy Alt"
+        if a.fuzzyCount < 8 then
+            nextGoal = "Роллить Royal Jelly под 10-16+ Fuzzy Bee + апнуть уровень 15+"
+        else
+            nextGoal = "Фарм/поддержка мейна: Fuzzy Bee 15+ ур., Polar Power 40+, нектары"
+        end
+    end
+
+    return phase, nextGoal
+end
+
+local function assessAccount()
+    state.status = "Оценка аккаунта..."
+    local honey, pollen, capacity = readStats()
+    local hive, beeCount, maxSlots, giftedCount, fuzzyCount = scanHive()
+    local tool, bag, mask = scanEquipment()
+    local activeQuests, questTargets, mobQuestTargets = scanActiveQuests()
+
+    local a = state.assessment
+    a.honey = honey
+    a.pollen = pollen
+    a.capacity = capacity
+    a.hive = hive
+    a.beeCount = beeCount
+    a.maxSlots = maxSlots
+    a.giftedCount = giftedCount
+    a.fuzzyCount = fuzzyCount
+    a.tool = tool
+    a.bag = bag
+    a.mask = mask
+    a.activeQuests = activeQuests
+    a.questTargets = questTargets
+    a.mobQuestTargets = mobQuestTargets
+    a.questSummary = #activeQuests > 0
+        and string.format("%d активн. (%s)", #activeQuests, activeQuests[1])
+        or "Нет активных квестов"
+
+    state.phase, a.nextGoal = determinePhaseAndNextGoal(a)
+    state.status = "Оценка завершена"
+    state.reason = a.nextGoal
+end
+
+--------------------------------------------------------------------------------
+-- ПРОМОКОДЫ (ТОЛЬКО СТАРТОВЫЕ БЕЗОПАСНЫЕ ИЗ РАЗДЕЛА 1.1)
+--------------------------------------------------------------------------------
+local function redeemSafeStarterCodes()
+    if state.codesRedeemed then return end
+    state.codesRedeemed = true
+    for _, code in ipairs(SAFE_STARTER_CODES) do
+        fireEvent("PromoCodeEvent", code)
+        task.wait(0.15)
+    end
+end
+
+--------------------------------------------------------------------------------
+-- ВЫБОР ПОЛЯ, ТЕЛЕПОРТ И СБОР ТОКЕНОВ НА ПОЛЕ (С УВЕЛИЧЕННЫМ MOVESPEED)
+--------------------------------------------------------------------------------
+local fieldOutlineBox = nil
+
+local function clearFieldOutline()
+    if fieldOutlineBox and fieldOutlineBox.Parent then
+        fieldOutlineBox:Destroy()
+    end
+    fieldOutlineBox = nil
+    local old = workspace:FindFirstChild("BSS_FuzzyAlt_FieldOutline")
+    if old then
+        old:Destroy()
+    end
+end
+
+local function updateFieldOutline(fieldPart)
+    clearFieldOutline()
+    if not fieldPart or not fieldPart:IsA("BasePart") then return end
+
+    local folder = Instance.new("Folder")
+    folder.Name = "BSS_FuzzyAlt_FieldOutline"
+
+    local boxPart = Instance.new("Part")
+    boxPart.Name = "Bounds"
+    boxPart.Anchored = true
+    boxPart.CanCollide = false
+    boxPart.CanQuery = false
+    boxPart.CanTouch = false
+    boxPart.Transparency = 1
+    boxPart.Size = Vector3.new(fieldPart.Size.X, 4, fieldPart.Size.Z)
+    boxPart.CFrame = fieldPart.CFrame + Vector3.new(0, 1, 0)
+    boxPart.Parent = folder
+
+    local sel = Instance.new("SelectionBox")
+    sel.Adornee = boxPart
+    sel.Color3 = Color3.fromRGB(0, 225, 255)
+    sel.LineThickness = 0.12
+    sel.SurfaceColor3 = Color3.fromRGB(0, 180, 255)
+    sel.SurfaceTransparency = 0.88
+    sel.Parent = boxPart
+
+    local halfX = fieldPart.Size.X * 0.5
+    local halfZ = fieldPart.Size.Z * 0.5
+    local thickness = 0.45
+    local edges = {
+        { size = Vector3.new(fieldPart.Size.X, thickness, thickness), offset = Vector3.new(0, 2.2, -halfZ) },
+        { size = Vector3.new(fieldPart.Size.X, thickness, thickness), offset = Vector3.new(0, 2.2,  halfZ) },
+        { size = Vector3.new(thickness, thickness, fieldPart.Size.Z), offset = Vector3.new(-halfX, 2.2, 0) },
+        { size = Vector3.new(thickness, thickness, fieldPart.Size.Z), offset = Vector3.new( halfX, 2.2, 0) },
+    }
+    for i, e in ipairs(edges) do
+        local bar = Instance.new("Part")
+        bar.Name = "Edge" .. i
+        bar.Anchored = true
+        bar.CanCollide = false
+        bar.CanQuery = false
+        bar.CanTouch = false
+        bar.Material = Enum.Material.Neon
+        bar.Color = Color3.fromRGB(0, 225, 255)
+        bar.Size = e.size
+        bar.CFrame = fieldPart.CFrame * CFrame.new(e.offset)
+        bar.Parent = folder
+    end
+
+    folder.Parent = workspace
+    fieldOutlineBox = folder
+end
+
+local function getFieldPart(fieldName)
+    local zones = workspace:FindFirstChild("FlowerZones")
+    if not zones then return nil end
+    return zones:FindFirstChild(fieldName)
+end
+
+local FIELD_BY_BEES = {}
+for _, f in ipairs(FIELDS) do
+    FIELD_BY_BEES[f.name] = f
+end
+
+local BEST_FIELDS_BY_COLOR = {
+    White = { "Coconut Field", "Pumpkin Patch", "Pineapple Patch", "Spider Field", "Dandelion Field" },
+    Red   = { "Pepper Patch", "Rose Field", "Strawberry Field", "Mushroom Field" },
+    Blue  = { "Pine Tree Forest", "Stump Field", "Bamboo Field", "Blue Flower Field" },
+}
+
+local NPC_QUEST_WEIGHT = {
+    ["Black Bear"]   = 100, -- доп. мёд за квесты + яйца (Silver/Gold/Diamond/Mythic)
+    ["Science Bear"] = 85,
+    ["Mother Bear"]  = 75,
+    ["Panda Bear"]   = 70,
+    ["Spirit Bear"]  = 70,
+    ["Dapper Bear"]  = 65,
+    ["Polar Bear"]   = 60,
+    ["Onett"]        = 55,
+    ["Brown Bear"]   = 40,
+}
+
+local function isFieldUnlocked(fieldName, bees)
+    local f = FIELD_BY_BEES[fieldName]
+    return f and bees >= f.bees and getFieldPart(fieldName) ~= nil
+end
+
+local function isStumpSnailAlive()
+    local monsters = workspace:FindFirstChild("Monsters")
+    if monsters then
+        for _, m in ipairs(monsters:GetChildren()) do
+            if string.find(string.lower(m.Name), "stump snail", 1, true) then
+                return true
+            end
+        end
+    end
+    local spawners = workspace:FindFirstChild("MonsterSpawners")
+    local sp = spawners and spawners:FindFirstChild("StumpSnail")
+    if sp then
+        local att = sp:FindFirstChild("TimerAttachment") or sp:FindFirstChild("Attachment")
+        local lbl = att and att:FindFirstChildWhichIsA("TextLabel", true)
+        if lbl and lbl.Visible and lbl.Text ~= "" and string.find(lbl.Text, "%d+:%d+") then
+            return false
+        end
+        local stats = getClientStats()
+        local mtimes = (stats and type(stats.MonsterTimes) == "table") and stats.MonsterTimes or {}
+        local lastKill = tonumber(mtimes["StumpSnail"]) or 0
+        local cdObj = sp:FindFirstChild("Cooldown")
+        local cooldown = (cdObj and tonumber(cdObj.Value)) or 345600
+        local srvNow = math.floor(workspace:GetServerTimeNow())
+        return (lastKill + cooldown) - srvNow <= 0
+    end
+    return true
+end
+
+local function chooseBestField()
+    local bees = state.assessment.beeCount
+    local targets = state.assessment.questTargets or {}
+
+    -- 1. Приоритет активным квестам на сбор пыльцы (с учетом доп. мёда Black Bear и т.д.)
+    local bestField, bestReason, bestScore = nil, nil, -1
+    for _, qt in ipairs(targets) do
+        if not qt.canComplete then
+            local candField = nil
+            local descTag = nil
+            if qt.zone and isFieldUnlocked(qt.zone, bees) then
+                candField = qt.zone
+                descTag = qt.zone
+            elseif qt.color and BEST_FIELDS_BY_COLOR[qt.color] then
+                for _, fname in ipairs(BEST_FIELDS_BY_COLOR[qt.color]) do
+                    if isFieldUnlocked(fname, bees) and not (fname == "Stump Field" and isStumpSnailAlive()) then
+                        candField = fname
+                        descTag = qt.color .. " Pollen -> " .. fname
+                        break
+                    end
+                end
+            end
+
+            if candField then
+                local score = NPC_QUEST_WEIGHT[qt.npc] or 50
+                if (qt.honeyReward or 0) > 0 then
+                    score += 20
+                end
+                if qt.zone then
+                    score += 10
+                end
+                if score > bestScore then
+                    bestScore = score
+                    bestField = candField
+                    local honeyNote = (qt.honeyReward and qt.honeyReward > 0)
+                        and (" (+" .. formatNumber(qt.honeyReward) .. " мёда)")
+                        or ""
+                    bestReason = string.format("Квест %s: %s [%s]%s",
+                        qt.npc, qt.questName, descTag, honeyNote)
+                end
+            end
+        end
+    end
+    if bestField then
+        return bestField, bestReason
+    end
+
+    -- 2. Иначе лучшее открытое поле по стратегии Fuzzy Alt (ранний синий / оптимальный фарм)
+    local preferredOrder
+    local phaseReason
+    if bees >= 35 then
+        preferredOrder = { "Pine Tree Forest", "Mountain Top Field", "Pumpkin Patch", "Coconut Field" }
+        phaseReason = "Фаза 3 (35+ пчел): синий/основной фарм под Diamond Mask и SSA"
+    elseif bees >= 25 then
+        preferredOrder = { "Mountain Top Field", "Pine Tree Forest", "Pumpkin Patch", "Bamboo Field" }
+        phaseReason = "Фаза 2 (25+ пчел): максимальный фарм меда на слоты 26-35"
+    elseif bees >= 15 then
+        preferredOrder = { "Pine Tree Forest", "Pumpkin Patch", "Cactus Field", "Bamboo Field" }
+        phaseReason = "Фаза 2 (15+ пчел): ранний синий фарм и подготовка к Honey/Bubble Mask"
+    elseif bees >= 5 then
+        preferredOrder = { "Bamboo Field", "Spider Field", "Strawberry Field", "Blue Flower Field" }
+        phaseReason = "Фаза 1 (5+ пчел): быстрый разгон меда на Bamboo/Spider"
+    else
+        preferredOrder = { "Blue Flower Field", "Clover Field", "Dandelion Field", "Sunflower Field" }
+        phaseReason = "Фаза 1 (старт): безопасный фарм на начальных полях"
+    end
+
+    for _, fname in ipairs(preferredOrder) do
+        for _, f in ipairs(FIELDS) do
+            if f.name == fname and bees >= f.bees and getFieldPart(fname) then
+                return fname, phaseReason
+            end
+        end
+    end
+
+    return "Sunflower Field", "Запасное стартовое поле"
+end
+
+local function getFieldMonsterTimers(fieldPart)
+    local spawners = workspace:FindFirstChild("MonsterSpawners")
+    if not spawners or not fieldPart then return 0, math.huge, "" end
+
+    local stats = getClientStats()
+    local mtimes = (stats and type(stats.MonsterTimes) == "table") and stats.MonsterTimes or {}
+    local now = os.time()
+    local readyCount = 0
+    local minLeft = math.huge
+    local names = {}
+    local maxR = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.65
+
+    for _, sp in ipairs(spawners:GetChildren()) do
+        local terr = sp:FindFirstChild("Territory")
+        local zone = sp:FindFirstChild("Zone")
+        local onField = (terr and terr:IsA("ObjectValue") and terr.Value == fieldPart)
+            or (zone and zone:IsA("ObjectValue") and zone.Value == fieldPart)
+        if not onField then
+            local spPos = sp:IsA("BasePart") and sp.Position
+                or (sp:FindFirstChild("Attachment") and sp.Attachment:IsA("Attachment") and sp.Attachment.WorldPosition)
+            if spPos and (spPos - fieldPart.Position).Magnitude <= maxR then
+                onField = true
+            end
+        end
+
+        if onField then
+            local cdObj = sp:FindFirstChild("Cooldown")
+            local mtObj = sp:FindFirstChild("MonsterType")
+            local cooldown = (cdObj and tonumber(cdObj.Value)) or 300
+            local lastKill = tonumber(mtimes[sp.Name]) or 0
+            local left = (lastKill + cooldown) - now
+            if left <= 0 then
+                readyCount += 1
+                table.insert(names, (mtObj and tostring(mtObj.Value)) or sp.Name)
+            elseif left < minLeft then
+                minLeft = left
+            end
+        end
+    end
+
+    return readyCount, minLeft, table.concat(names, ", ")
+end
+
+local function getFieldThreats(fieldPart, playerPos, prevMobPositions, dt)
+    local monsters = workspace:FindFirstChild("Monsters")
+    if not monsters or not fieldPart then return {} end
+
+    local threats = {}
+    local pFlat = Vector3.new(playerPos.X, 0, playerPos.Z)
+    local maxFieldDist = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.75 + 25
+
+    for _, m in ipairs(monsters:GetChildren()) do
+        local mRoot = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
+        local mHum = m:FindFirstChildOfClass("Humanoid")
+        local isDead = mHum and mHum.Health <= 0
+        if mRoot and not isDead then
+            local mPos = mRoot.Position
+            if (mPos - fieldPart.Position).Magnitude <= maxFieldDist then
+                local vel = mRoot.AssemblyLinearVelocity
+                if vel.Magnitude < 0.5 and prevMobPositions[m] and dt and dt > 0 then
+                    vel = (mPos - prevMobPositions[m]) / dt
+                end
+                prevMobPositions[m] = mPos
+
+                local velFlat = Vector3.new(vel.X, 0, vel.Z)
+                local predPos = mPos + velFlat * 0.55
+                local mFlat = Vector3.new(mPos.X, 0, mPos.Z)
+                local predFlat = Vector3.new(predPos.X, 0, predPos.Z)
+                local dist = (pFlat - mFlat).Magnitude
+                local predDist = (pFlat - predFlat).Magnitude
+                -- Speed component directed at the player (positive = mob is charging us)
+                local toPlayer = pFlat - mFlat
+                local closing = (toPlayer.Magnitude > 0.1) and velFlat:Dot(toPlayer.Unit) or 0
+
+                table.insert(threats, {
+                    model = m,
+                    name = m.Name,
+                    pos = mPos,
+                    predPos = predPos,
+                    look = mRoot.CFrame.LookVector,
+                    speed = velFlat.Magnitude,
+                    dist = dist,
+                    predDist = predDist,
+                    closing = closing,
+                })
+            end
+        end
+    end
+
+    table.sort(threats, function(a, b)
+        return math.min(a.dist, a.predDist) < math.min(b.dist, b.predDist)
+    end)
+    return threats
+end
+
+local function isNearThreat(pos, threats, safeRadius)
+    if not threats or #threats == 0 then return false end
+    local pFlat = Vector3.new(pos.X, 0, pos.Z)
+    for _, th in ipairs(threats) do
+        local mFlat = Vector3.new(th.pos.X, 0, th.pos.Z)
+        local predFlat = Vector3.new(th.predPos.X, 0, th.predPos.Z)
+        if (pFlat - mFlat).Magnitude < safeRadius or (pFlat - predFlat).Magnitude < safeRadius then
+            return true
+        end
+    end
+    return false
+end
+
+-- Flat distance from point p to segment a-b
+local function distToSegmentFlat(p, a, b)
+    local pf = Vector3.new(p.X, 0, p.Z)
+    local af = Vector3.new(a.X, 0, a.Z)
+    local bf = Vector3.new(b.X, 0, b.Z)
+    local ab = bf - af
+    local len2 = ab:Dot(ab)
+    if len2 < 1e-4 then
+        return (pf - af).Magnitude
+    end
+    local t = math.clamp((pf - af):Dot(ab) / len2, 0, 1)
+    return (pf - (af + ab * t)).Magnitude
+end
+
+-- True if the straight run from a to b does not pass near any mob (current or predicted position)
+local function isPathSafe(a, b, threats, radius)
+    for _, th in ipairs(threats or {}) do
+        if distToSegmentFlat(th.pos, a, b) < radius or distToSegmentFlat(th.predPos, a, b) < radius then
+            return false
+        end
+    end
+    return true
+end
+
+local lastDodgeDir = nil
+
+-- Samples 16 directions x 3 distances inside the field and picks the point
+-- farthest from all mobs, whose path does not cross a mob, preferring the previous direction
+local function computeDodgePoint(fieldPart, playerPos, threats)
+    local fieldCF = fieldPart.CFrame
+    local maxX = math.max(4, fieldPart.Size.X * 0.5 - 5)
+    local maxZ = math.max(4, fieldPart.Size.Z * 0.5 - 5)
+
+    local bestPt, bestScore, bestDir = nil, -math.huge, nil
+    for i = 0, 15 do
+        local ang = (i / 16) * math.pi * 2
+        local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+        for _, dist in ipairs({ 14, 22, 30 }) do
+            local cand = playerPos + dir * dist
+            local rel = fieldCF:PointToObjectSpace(cand)
+            if math.abs(rel.X) <= maxX and math.abs(rel.Z) <= maxZ then
+                local pt = fieldCF:PointToWorldSpace(Vector3.new(rel.X, 2, rel.Z))
+                local minD = math.huge
+                for _, th in ipairs(threats) do
+                    local d1 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.pos.X, 0, th.pos.Z)).Magnitude
+                    local d2 = (Vector3.new(pt.X, 0, pt.Z) - Vector3.new(th.predPos.X, 0, th.predPos.Z)).Magnitude
+                    minD = math.min(minD, d1, d2)
+                end
+                local score = math.min(minD, 45)
+                if not isPathSafe(playerPos, pt, threats, 8) then
+                    score -= 30
+                end
+                -- Edge penalty: being pinned to the field border means no room for the next dodge
+                local edge = math.min(maxX - math.abs(rel.X), maxZ - math.abs(rel.Z))
+                if edge < 8 then
+                    score -= (8 - edge) * 1.5
+                end
+                -- Keep the previous direction to avoid jittering back and forth
+                if lastDodgeDir then
+                    score += dir:Dot(lastDodgeDir) * 4
+                end
+                if score > bestScore then
+                    bestScore, bestPt, bestDir = score, pt, dir
+                end
+            end
+        end
+    end
+
+    if bestPt then
+        lastDodgeDir = bestDir
+        return bestPt
+    end
+    return fieldCF.Position + Vector3.new(0, 2, 0)
+end
+
+local function isTokenValid(token, fieldPart, ignoredTokens, now)
+    if not token or not token.Parent then return false end
+    if not token:IsA("BasePart") then return false end
+    -- Одноразовые/уже собранные токены висят с Transparency ~0.70
+    if token.Transparency >= 0.3 then return false end
+    if ignoredTokens then
+        local untilTime = ignoredTokens[token]
+        if untilTime and (now or os.clock()) < untilTime then
+            return false
+        end
+    end
+    local rel = fieldPart.CFrame:PointToObjectSpace(token.Position)
+    local halfX = fieldPart.Size.X * 0.5 + 3
+    local halfZ = fieldPart.Size.Z * 0.5 + 3
+    return math.abs(rel.X) <= halfX
+        and math.abs(rel.Z) <= halfZ
+        and rel.Y >= -3
+        and rel.Y <= 12
+end
+
+local function findNearestToken(fieldPart, ignoredTokens, threats)
+    local collectibles = workspace:FindFirstChild("Collectibles")
+    if not collectibles then return nil end
+    local _, root, _ = getCharacter()
+    if not root then return nil end
+
+    local bestToken = nil
+    local bestDist = math.huge
+    local rootPos = root.Position
+    local now = os.clock()
+
+    for _, token in ipairs(collectibles:GetChildren()) do
+        if isTokenValid(token, fieldPart, ignoredTokens, now)
+            and not isNearThreat(token.Position, threats, 18)
+            and isPathSafe(rootPos, token.Position, threats, 11)
+        then
+            local distFromPlayer = (token.Position - rootPos).Magnitude
+            if distFromPlayer < bestDist then
+                bestDist = distFromPlayer
+                bestToken = token
+            end
+        end
+    end
+    return bestToken, bestDist
+end
+
+local function activateTool()
+    local char = player.Character
+    if not char then return end
+    local tool = char:FindFirstChildWhichIsA("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+    fireEvent("ToolCollect")
+end
+
+local function convertPollenAtHive()
+    local hive = state.assessment.hive or claimFreeHiveIfNeeded()
+    if not hive then
+        state.status = "Нет свободного улья!"
+        task.wait(2)
+        return
+    end
+    state.assessment.hive = hive
+    local hiveCF = getHiveCFrame(hive)
+    if not hiveCF then return end
+
+    state.status = "Телепорт к улью (конвертация)"
+    state.reason = string.format("Рюкзак заполнен (%s/%s) — конвертация мёда в улье",
+        formatNumber(state.assessment.pollen), formatNumber(state.assessment.capacity))
+    teleportTo(hiveCF)
+    task.wait(0.35)
+    fireEvent("PlayerHiveCommand", "ToggleHoneyMaking")
+
+    local deadline = os.clock() + 45
+    local lastHoney, _, _ = readStats()
+    local zeroPollenSince = nil
+    local lastHoneyGainAt = os.clock()
+
+    while state.alive and state.running and os.clock() < deadline do
+        local honey, pollen, capacity = readStats()
+        state.assessment.honey = honey
+        state.assessment.pollen = pollen
+        state.assessment.capacity = capacity
+
+        if honey > lastHoney then
+            lastHoney = honey
+            lastHoneyGainAt = os.clock()
+        end
+
+        if pollen <= 0 then
+            zeroPollenSince = zeroPollenSince or os.clock()
+            -- Ждём, пока пчёлы полностью завершат переработку и мёд перестанет прибавляться
+            if (os.clock() - zeroPollenSince >= 2.5) and (os.clock() - lastHoneyGainAt >= 2.2) then
+                break
+            end
+        else
+            zeroPollenSince = nil
+        end
+
+        -- Если далеко от улья (упал/сдвинуло), телепорт обратно
+        local _, root, _ = getCharacter()
+        if root and (root.Position - hiveCF.Position).Magnitude > 14 then
+            teleportTo(hiveCF)
+            task.wait(0.3)
+            fireEvent("PlayerHiveCommand", "ToggleHoneyMaking")
+        end
+        task.wait(0.35)
+    end
+    task.wait(0.3)
+end
+
+local function interactWithQuestNPCs()
+    local stats = getClientStats()
+    local qmod = getQuestsModule()
+    if not stats or not qmod then return end
+
+    local activeNpcs = {}
+    local completedAny = false
+    for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
+        local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
+        local npc = (okDef and qdef and qdef.NPC) or nil
+        local okComp, canComp = pcall(function() return qmod:CanComplete(aq.Name, stats) end)
+        if okComp and canComp then
+            state.status = "Сдача квеста: " .. tostring(aq.Name)
+            state.reason = string.format("Сдаём выполненный квест %s (%s)", tostring(aq.Name), tostring(npc or "NPC"))
+            fireEvent("CompleteQuest", aq.Name)
+            if npc then
+                fireEvent("CompleteQuestFromPool", npc)
+            end
+            completedAny = true
+            task.wait(0.25)
+        elseif npc then
+            activeNpcs[npc] = true
+        end
+    end
+
+    if completedAny then
+        task.wait(0.35)
+        stats = getClientStats() or stats
+        activeNpcs = {}
+        for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
+            local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
+            if okDef and qdef and qdef.NPC then
+                activeNpcs[qdef.NPC] = true
+            end
+        end
+    end
+
+    -- Берём новый квест только у тех NPC, от которых сейчас нет активного квеста
+    local completedSet = {}
+    for _, qn in ipairs((stats.Quests and stats.Quests.Completed) or {}) do
+        completedSet[qn] = true
+    end
+
+    local okAll, allQuests = pcall(function() return qmod:GetAllQuests() end)
+    for _, npcInfo in ipairs(QUEST_NPC_PRIORITY) do
+        if not state.running or not state.alive then return end
+        if state.assessment.beeCount >= npcInfo.minBees and not activeNpcs[npcInfo.name] then
+            local took = false
+            if okAll and type(allQuests) == "table" then
+                for _, q in pairs(allQuests) do
+                    if type(q) == "table" and q.NPC == npcInfo.name and not q.Repeatable and not completedSet[q.Name] then
+                        local okReq, req = pcall(function() return qmod:CheckRequirements(q.Name, stats) end)
+                        if okReq and req then
+                            state.status = "Новый квест: " .. npcInfo.name
+                            state.reason = string.format("Берём квест %s у %s", tostring(q.Name), npcInfo.name)
+                            fireEvent("GiveQuest", q.Name)
+                            took = true
+                            task.wait(0.25)
+                            break
+                        end
+                    end
+                end
+            end
+            if not took then
+                fireEvent("GiveQuestFromPool", npcInfo.name)
+            end
+        end
+    end
+end
+
+local function hasMotherBearFeedQuest()
+    for _, qText in ipairs(state.assessment.activeQuests) do
+        local low = string.lower(qText)
+        if string.find(low, "mother bear", 1, true)
+            or string.find(low, "treat", 1, true)
+            or string.find(low, "feed", 1, true)
+            or string.find(low, "bond", 1, true)
+            or string.find(low, "level", 1, true)
+        then
+            return true, qText
+        end
+    end
+    return false, nil
+end
+
+local function feedTreatsForQuestIfNeeded()
+    local needFeed, qText = hasMotherBearFeedQuest()
+    if not needFeed then return end
+
+    local hive = state.assessment.hive or findPlayerHive()
+    if not hive then return end
+    local cells = hive:FindFirstChild("Cells")
+    if not cells then return end
+
+    for _, cell in ipairs(cells:GetChildren()) do
+        local beeType = cell:FindFirstChild("BeeType")
+        local cellType = cell:FindFirstChild("CellType")
+        local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+        if bName ~= "" and bName ~= "Empty" then
+            local col = cell:FindFirstChild("CellX")
+            local row = cell:FindFirstChild("CellY")
+            if col and row then
+                state.status = "Кормление пчелы (Treat)"
+                state.reason = "Кормление печеньем (Treat) из инвентаря — для квеста Mother Bear"
+                -- Только обычные Treat (безопасно, не трогает яйца/фрукты)
+                fireEvent("ConstructHiveCellFromEgg", col.Value, row.Value, "Treat", 5)
+                task.wait(0.25)
+                break
+            end
+        end
+    end
+end
+
+-- Особо важные токены: 1 = безлимитный ТП, 2 = тикеты до 5/мин, 3 = клей/масло/энзимы/глиттер до 3/мин (по всей карте)
+local RARE_TOKEN_IDS = {
+    ["1471849394"] = { tier = 1, name = "Gold Egg" },
+    ["1471850677"] = { tier = 1, name = "Diamond Egg" },
+    ["4520739302"] = { tier = 1, name = "Mythic Egg" },
+    ["2007771339"] = { tier = 1, name = "Star Egg" },
+    ["2028603146"] = { tier = 1, name = "Star Treat" },
+    ["1674871631"] = { tier = 2, name = "Ticket" },
+    ["2504978518"] = { tier = 3, name = "Glue" },
+    ["2545746569"] = { tier = 3, name = "Oil" },
+    ["2584584968"] = { tier = 3, name = "Enzymes" },
+    ["2542899798"] = { tier = 3, name = "Glitter" },
+}
+local ticketTpTimestamps = {}
+local craftTpTimestamps = {}
+
+local function getTokenRareInfo(token)
+    for _, ch in ipairs(token:GetChildren()) do
+        if ch:IsA("Decal") or ch:IsA("Texture") then
+            local tex = tostring(ch.Texture)
+            local id = string.match(tex, "%d+")
+            if id and RARE_TOKEN_IDS[id] then
+                return RARE_TOKEN_IDS[id]
+            end
+        end
+    end
+    return nil
+end
+
+local function canUseRateLimitedTp(list, limit, now)
+    local kept = {}
+    for _, ts in ipairs(list) do
+        if (now - ts) < 60 then
+            table.insert(kept, ts)
+        end
+    end
+    table.clear(list)
+    for _, ts in ipairs(kept) do
+        table.insert(list, ts)
+    end
+    return #list < limit
+end
+
+local function isTokenInUnlockedArea(pos, bees)
+    for _, f in ipairs(FIELDS) do
+        if bees >= f.bees then
+            local fp = getFieldPart(f.name)
+            if fp then
+                local rel = fp.CFrame:PointToObjectSpace(pos)
+                local halfX = fp.Size.X * 0.5 + 4
+                local halfZ = fp.Size.Z * 0.5 + 4
+                if math.abs(rel.X) <= halfX and math.abs(rel.Z) <= halfZ and rel.Y >= -3 and rel.Y <= 12 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function tryTeleportRareTokens(returnPart, ignoredTokens, now)
+    local collectibles = workspace:FindFirstChild("Collectibles")
+    if not collectibles then return false end
+
+    local _, r, _ = getCharacter()
+    local origPos = r and r.Position
+    local bees = state.assessment.beeCount
+
+    for _, token in ipairs(collectibles:GetChildren()) do
+        if token and token.Parent and token:IsA("BasePart") and token.Transparency < 0.3
+            and isTokenInUnlockedArea(token.Position, bees)
+        then
+            local untilTime = ignoredTokens and ignoredTokens[token]
+            if not untilTime or now >= untilTime then
+                local info = getTokenRareInfo(token)
+                if info then
+                    local allowed = false
+                    if info.tier == 1 then
+                        allowed = true
+                    elseif info.tier == 2 and canUseRateLimitedTp(ticketTpTimestamps, 5, now) then
+                        table.insert(ticketTpTimestamps, now)
+                        allowed = true
+                    elseif info.tier == 3 and canUseRateLimitedTp(craftTpTimestamps, 3, now) then
+                        table.insert(craftTpTimestamps, now)
+                        allowed = true
+                    end
+
+                    if allowed then
+                        state.status = "ТП к токену: " .. info.name
+                        state.reason = "Редкий дроп по карте (" .. info.name .. ") — автосбор телепортом"
+                        teleportTo(CFrame.new(token.Position))
+                        if ignoredTokens then
+                            ignoredTokens[token] = now + 12
+                        end
+                        task.wait(0.12)
+                        if returnPart and origPos and (token.Position - returnPart.Position).Magnitude > 75 then
+                            teleportTo(returnPart.CFrame)
+                        end
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local DISPENSER_TOYS = {
+    { name = "Wealth Clock",               noTp = true },
+    { name = "Treat Dispenser",            noTp = false },
+    { name = "Blueberry Dispenser",        noTp = false },
+    { name = "Strawberry Dispenser",       noTp = false },
+    { name = "Coconut Dispenser",          noTp = false },
+    { name = "Glue Dispenser",             noTp = true, direct = true },
+    { name = "Free Royal Jelly Dispenser", noTp = false },
+    { name = "Free Ant Pass Dispenser",    noTp = false },
+    { name = "Free Robo Pass Dispenser",   noTp = false },
+    { name = "Honey Dispenser",            noTp = false },
+    { name = "Honeystorm",                 noTp = false },
+}
+
+local toySkipUntil = {}
+
+local function claimDispensersAndClock()
+    local toysFolder = workspace:FindFirstChild("Toys")
+    local stats = getClientStats()
+    local events = getEventsFolder()
+    local toyEvent = events and events:FindFirstChild("ToyEvent")
+    if not toysFolder or not stats or not toyEvent then return end
+
+    local ttimes = type(stats.ToyTimes) == "table" and stats.ToyTimes or {}
+    local srvNow = math.floor(workspace:GetServerTimeNow())
+    local nowClock = os.clock()
+
+    for _, d in ipairs(DISPENSER_TOYS) do
+        if not state.running or not state.alive then break end
+        if d.direct then
+            pcall(function() toyEvent:FireServer(d.name) end)
+            continue
+        end
+        local skip = toySkipUntil[d.name]
+        if not skip or nowClock >= skip then
+            local toy = toysFolder:FindFirstChild(d.name)
+            if toy then
+                local cdObj = toy:FindFirstChild("Cooldown")
+                local cd = (cdObj and tonumber(cdObj.Value)) or 3600
+                local last = tonumber(ttimes[d.name]) or 0
+                if (last + cd) <= srvNow then
+                    state.status = "Диспенсер (ивент): " .. d.name
+                    state.reason = "Автосбор без ТП (" .. d.name .. ")"
+                    pcall(function() toyEvent:FireServer(d.name) end)
+                    task.wait(0.15)
+                    local afterStats = getClientStats()
+                    local afterTime = (afterStats and afterStats.ToyTimes and tonumber(afterStats.ToyTimes[d.name])) or 0
+                    if afterTime <= last then
+                        toySkipUntil[d.name] = os.clock() + 300
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function autoBuyAndHatchBees()
+    local hive = state.assessment.hive or findPlayerHive()
+    if not hive then return end
+    local cells = hive:FindFirstChild("Cells")
+    if not cells then return end
+
+    local events = getEventsFolder()
+    local pkgEvent = events and events:FindFirstChild("ItemPackageEvent")
+    local hatchEvent = events and events:FindFirstChild("ConstructHiveCellFromEgg")
+    if not hatchEvent then return end
+
+    local changed = false
+    for _, cell in ipairs(cells:GetChildren()) do
+        if not state.running or not state.alive then break end
+        local beeType = cell:FindFirstChild("BeeType")
+        local cellType = cell:FindFirstChild("CellType")
+        local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+        local col = cell:FindFirstChild("CellX")
+        local row = cell:FindFirstChild("CellY")
+        if col and row then
+            if bName == "" or bName == "Empty" then
+                local stats = getClientStats()
+                local basicCount = (stats and stats.Eggs and tonumber(stats.Eggs.Basic)) or 0
+                if basicCount < 1 and pkgEvent then
+                    state.status = "Покупка Basic Egg..."
+                    state.reason = "Есть пустой слот в улье и мёд — покупаем Basic Egg"
+                    local okBuy, bought = pcall(function()
+                        return pkgEvent:InvokeServer("Purchase", { Type = "Basic", Category = "Eggs", Amount = 1 })
+                    end)
+                    if not (okBuy and bought) then
+                        break
+                    end
+                    task.wait(0.15)
+                end
+
+                state.status = "Вылупление пчелы..."
+                state.reason = string.format("Ставим Basic Egg в слот (%d,%d)", col.Value, row.Value)
+                local okHatch = pcall(function()
+                    return hatchEvent:InvokeServer(col.Value, row.Value, "Basic", 1)
+                end)
+                if okHatch then
+                    changed = true
+                    task.wait(0.25)
+                    stats = getClientStats()
+                    local rj = (stats and stats.Eggs and tonumber(stats.Eggs.RoyalJelly)) or 0
+                    local cellData = stats and stats.Honeycomb and stats.Honeycomb[tostring(col.Value)]
+                        and stats.Honeycomb[tostring(col.Value)][tostring(row.Value)]
+                    local hatchedType = (cellData and cellData.BeeType) or ((beeType and tostring(beeType.Value)) or "")
+                    if rj > 0 and (hatchedType == "Basic" or hatchedType == "") then
+                        state.status = "Royal Jelly -> случайная пчела"
+                        state.reason = "Меняем новую Basic Bee на случайную через Royal Jelly (1 раз)"
+                        pcall(function()
+                            hatchEvent:InvokeServer(col.Value, row.Value, "RoyalJelly", 1)
+                        end)
+                        task.wait(0.2)
+                    end
+                else
+                    break
+                end
+            end
+        end
+    end
+    if changed then
+        assessAccount()
+    end
+end
+
+-- Полная таблица тиров ВСЕЙ экипировки (включая HQ/эндовую), чтобы никогда не откатывать на тир ниже
+local KNOWN_ITEM_TIERS = {
+    Tool = {
+        ["Scooper"] = 0, ["Rake"] = 1, ["Clippers"] = 1, ["Magnet"] = 2,
+        ["Vacuum"] = 3, ["Super-Scooper"] = 4, ["Pulsar"] = 5, ["Electro-Magnet"] = 5,
+        ["Scissors"] = 5, ["Honey Dipper"] = 6, ["Bubble Wand"] = 6, ["Scythe"] = 6,
+        ["Golden Rake"] = 7, ["Spark Staff"] = 7, ["Porcelain Dipper"] = 8,
+        ["Petal Wand"] = 9, ["Tide Popper"] = 10, ["Dark Scythe"] = 10, ["Gummyballer"] = 10,
+    },
+    Bag = {
+        ["Pouch"] = 0, ["Jar"] = 1, ["Backpack"] = 2, ["Canister"] = 3,
+        ["Mega-Jug"] = 4, ["Compressor"] = 5, ["Elite Barrel"] = 6,
+        ["Port-O-Hive"] = 7, ["Blue Port-O-Hive"] = 7, ["Red Port-O-Hive"] = 7,
+        ["Porcelain Port-O-Hive"] = 8, ["Coconut Canister"] = 9,
+    },
+    Mask = {
+        ["Helmet"] = 1, ["Propeller Hat"] = 2, ["Beekeeper's Mask"] = 3,
+        ["Honey Mask"] = 4, ["Bubble Mask"] = 4, ["Fire Mask"] = 4,
+        ["Diamond Mask"] = 5, ["Demon Mask"] = 5, ["Gummy Mask"] = 5,
+    },
+    Belt = {
+        ["Belt Pocket"] = 1, ["Belt Bag"] = 2, ["Mondo Belt Bag"] = 3,
+        ["Honeycomb Belt"] = 4, ["Petal Belt"] = 5,
+    },
+    Boots = {
+        ["Basic Boots"] = 1, ["Hiking Boots"] = 2, ["Beekeeper's Boots"] = 3,
+        ["Coconut Clogs"] = 4, ["Gummy Boots"] = 5,
+    },
+}
+
+local GEAR_UPGRADES = {
+    -- Инструменты (Collectors)
+    { name = "Rake",             cat = "Collector", group = "Tool", tier = 1, shop = "BasicShop",   cost = 800 },
+    { name = "Magnet",           cat = "Collector", group = "Tool", tier = 2, shop = "BasicShop",   cost = 5500 },
+    { name = "Vacuum",           cat = "Collector", group = "Tool", tier = 3, shop = "BasicShop",   cost = 14000 },
+    { name = "Super-Scooper",    cat = "Collector", group = "Tool", tier = 4, shop = "ProShop",     cost = 40000 },
+    { name = "Pulsar",           cat = "Collector", group = "Tool", tier = 5, shop = "ProShop",     cost = 125000 },
+    { name = "Honey Dipper",     cat = "Collector", group = "Tool", tier = 6, shop = "ProShop",     cost = 1500000 },
+    { name = "Golden Rake",      cat = "Collector", group = "Tool", tier = 7, shop = "Mountaintop", cost = 20000000 },
+    { name = "Porcelain Dipper", cat = "Collector", group = "Tool", tier = 8, shop = "Mountaintop", cost = 150000000 },
+    -- Рюкзаки (Accessory / Backpacks)
+    { name = "Jar",                  cat = "Accessory", group = "Bag", tier = 1, shop = "BasicShop",   cost = 650 },
+    { name = "Backpack",             cat = "Accessory", group = "Bag", tier = 2, shop = "BasicShop",   cost = 5500 },
+    { name = "Canister",             cat = "Accessory", group = "Bag", tier = 3, shop = "BasicShop",   cost = 22000 },
+    { name = "Mega-Jug",             cat = "Accessory", group = "Bag", tier = 4, shop = "ProShop",     cost = 50000 },
+    { name = "Compressor",           cat = "Accessory", group = "Bag", tier = 5, shop = "ProShop",     cost = 160000 },
+    { name = "Elite Barrel",         cat = "Accessory", group = "Bag", tier = 6, shop = "ProShop",     cost = 400000 },
+    { name = "Port-O-Hive",          cat = "Accessory", group = "Bag", tier = 7, shop = "ProShop",     cost = 1250000 },
+    { name = "Porcelain Port-O-Hive",cat = "Accessory", group = "Bag", tier = 8, shop = "Mountaintop", cost = 250000000 },
+    -- Поздняя экипировка с горы (ранние шапки/ремни/ботинки не покупаем)
+    { name = "Mondo Belt Bag",       cat = "Accessory", group = "Belt",  tier = 3, shop = "Mountaintop", cost = 12400000 },
+    { name = "Beekeeper's Boots",    cat = "Accessory", group = "Boots", tier = 3, shop = "Mountaintop", cost = 15000000 },
+    { name = "Beekeeper's Mask",     cat = "Accessory", group = "Mask",  tier = 3, shop = "Mountaintop", cost = 20000000 },
+}
+
+local gearSkipUntil = {}
+
+local function autoBuyEquipment()
+    local stats = getClientStats()
+    local events = getEventsFolder()
+    local pkgEvent = events and events:FindFirstChild("ItemPackageEvent")
+    local shops = workspace:FindFirstChild("Shops")
+    if not stats or not pkgEvent or not shops then return end
+
+    local eqTool = tostring(stats.EquippedCollector or "")
+    local eqAccTbl = type(stats.EquippedAccessories) == "table" and stats.EquippedAccessories or {}
+    local eqBag = tostring(eqAccTbl.Container or stats.EquippedBackpack or "")
+    -- Если статы ещё не прогрузились, не считаем тир нулевым
+    if eqTool == "" or eqBag == "" or stats.Honey == nil then return end
+
+    local owned = {}
+    for _, tbl in ipairs({ stats.Collectors, stats.Backpacks, stats.Accessories, eqAccTbl }) do
+        if type(tbl) == "table" then
+            for k, v in pairs(tbl) do
+                if type(v) == "string" then
+                    owned[v] = true
+                elseif v then
+                    owned[tostring(k)] = true
+                end
+            end
+        end
+    end
+    owned[eqTool] = true
+    owned[eqBag] = true
+
+    local char = player.Character
+    if char then
+        for _, ch in ipairs(char:GetChildren()) do
+            if ch:IsA("Tool") or ch:IsA("Accessory") then
+                owned[ch.Name] = true
+            end
+        end
+    end
+
+    local curTier = { Tool = 0, Bag = 0, Belt = 0, Boots = 0, Mask = 0 }
+    local bestOwned = {}
+    -- Защита от неизвестных/особых вещей: если надетая вещь не в таблице, блокируем покупки/переодевание в этой группе
+    if KNOWN_ITEM_TIERS.Tool[eqTool] == nil then
+        curTier.Tool = 999
+    end
+    if KNOWN_ITEM_TIERS.Bag[eqBag] == nil then
+        curTier.Bag = 999
+    end
+
+    for group, tbl in pairs(KNOWN_ITEM_TIERS) do
+        for itemName, tier in pairs(tbl) do
+            if owned[itemName] and tier > (curTier[group] or 0) then
+                curTier[group] = tier
+                bestOwned[group] = itemName
+            end
+        end
+    end
+
+    -- Надеваем лучший уже имеющийся предмет в каждой группе, если сейчас надет хуже
+    local eqSet = { [eqTool] = true, [eqBag] = true }
+    for _, v in pairs(eqAccTbl) do
+        if type(v) == "string" then eqSet[v] = true end
+    end
+    local equippedChanged = false
+    for group, bestName in pairs(bestOwned) do
+        if curTier[group] < 999 and not eqSet[bestName] then
+            local cat = (group == "Tool") and "Collector" or "Accessory"
+            local okEq, resEq = pcall(function()
+                return pkgEvent:InvokeServer("Equip", { Type = bestName, Category = cat })
+            end)
+            if okEq and resEq then
+                equippedChanged = true
+                state.status = "Экипировка: " .. bestName
+                state.reason = "Надет лучший из имеющихся предметов (" .. bestName .. ")"
+                task.wait(0.15)
+            end
+        end
+    end
+    if equippedChanged then
+        stats = getClientStats() or stats
+    end
+
+    -- Выбираем только 1 лучший доступный апгрейд в каждой группе строго выше текущего тира
+    local honey = tonumber(stats.Honey) or 0
+    local now = os.clock()
+    local bestPerGroup = {}
+    for _, g in ipairs(GEAR_UPGRADES) do
+        local skipUntil = gearSkipUntil[g.name]
+        if not owned[g.name]
+            and (not skipUntil or now >= skipUntil)
+            and g.tier > (curTier[g.group] or 0)
+            and honey >= g.cost
+        then
+            local prev = bestPerGroup[g.group]
+            if not prev or g.tier > prev.tier then
+                bestPerGroup[g.group] = g
+            end
+        end
+    end
+
+    local toBuy = {}
+    for _, g in pairs(bestPerGroup) do
+        table.insert(toBuy, g)
+    end
+    if #toBuy == 0 then return end
+    table.sort(toBuy, function(a, b) return a.cost > b.cost end)
+
+    local boughtAny = false
+    local visitedShop = nil
+    for _, g in ipairs(toBuy) do
+        if not state.running or not state.alive then break end
+        local curStats = getClientStats()
+        local curHoney = (curStats and tonumber(curStats.Honey)) or 0
+        if curHoney < g.cost then continue end
+
+        local sh = shops:FindFirstChild(g.shop)
+        local floorObj = sh and sh:FindFirstChild("Floor")
+        local floorPart = (floorObj and floorObj:IsA("ObjectValue") and floorObj.Value)
+            or (sh and sh:FindFirstChild("Terrain"))
+            or (sh and sh:FindFirstChildWhichIsA("BasePart", true))
+        if floorPart and floorPart:IsA("BasePart") then
+            if visitedShop ~= g.shop then
+                state.status = "Покупка экипировки: " .. g.name
+                state.reason = string.format("Летим в %s за %s (%s мёда)", g.shop, g.name, formatNumber(g.cost))
+                teleportTo(floorPart.CFrame)
+                visitedShop = g.shop
+                task.wait(0.25)
+            end
+            local okBuy, resBuy = pcall(function()
+                return pkgEvent:InvokeServer("Purchase", { Type = g.name, Category = g.cat })
+            end)
+            if okBuy and resBuy then
+                boughtAny = true
+                task.wait(0.2)
+            else
+                gearSkipUntil[g.name] = os.clock() + 300
+            end
+        end
+    end
+
+    if boughtAny then
+        assessAccount()
+    end
+end
+
+local mobSpawnerCooldownUntil = {}
+
+local function isSpawnerOnCooldown(sp, mtimes, srvNow)
+    local untilClock = mobSpawnerCooldownUntil[sp.Name]
+    if untilClock and os.clock() < untilClock then
+        return true
+    end
+
+    local att = sp:FindFirstChild("TimerAttachment") or sp:FindFirstChild("Attachment")
+    if att then
+        local tgui = att:FindFirstChildWhichIsA("BillboardGui", true)
+        local lbl = att:FindFirstChildWhichIsA("TextLabel", true)
+        if lbl and lbl.Text ~= "" and string.find(lbl.Text, "%d+:%d+") then
+            if (not tgui or tgui.Enabled) and lbl.Visible then
+                return true
+            end
+        end
+    end
+
+    local cdObj = sp:FindFirstChild("Cooldown")
+    local cooldown = (cdObj and tonumber(cdObj.Value)) or 300
+    local lastKill = tonumber(mtimes[sp.Name]) or 0
+    return (lastKill + cooldown) - srvNow > 0
+end
+
+local activeMobQuestLock = nil
+
+local function isDangerousMob(mobName, beeCount)
+    local low = string.lower(tostring(mobName or ""))
+    if string.find(low, "werewolf", 1, true)
+        or string.find(low, "mantis", 1, true)
+        or string.find(low, "scorpion", 1, true)
+        or string.find(low, "king beetle", 1, true)
+        or string.find(low, "tunnel bear", 1, true)
+        or string.find(low, "coconut crab", 1, true)
+        or string.find(low, "stump snail", 1, true)
+        or string.find(low, "vicious", 1, true)
+        or string.find(low, "windy", 1, true)
+    then
+        return true
+    end
+    if string.find(low, "spider", 1, true) and (beeCount or 0) < 15 then
+        return true
+    end
+    return false
+end
+
+local function hasDangerousThreat(threats, beeCount)
+    for _, th in ipairs(threats or {}) do
+        if isDangerousMob(th.name, beeCount) then
+            return th
+        end
+    end
+    return nil
+end
+
+local lastMobTpAt = 0
+
+local function findSafeBehindMobPoint(fieldPart, threats, primaryThreat)
+    local fieldCF = fieldPart.CFrame
+    local maxX = math.max(4, fieldPart.Size.X * 0.5 - 5)
+    local maxZ = math.max(4, fieldPart.Size.Z * 0.5 - 5)
+
+    local look = primaryThreat.look or Vector3.new(0, 0, 1)
+    local backFlat = Vector3.new(-look.X, 0, -look.Z)
+    if backFlat.Magnitude < 0.05 then
+        backFlat = Vector3.new(0, 0, -1)
+    else
+        backFlat = backFlat.Unit
+    end
+
+    local candidates = {}
+    -- Приоритетные точки за спиной атакующего моба (0°, ±35°, ±70°)
+    for _, angDeg in ipairs({ 0, 35, -35, 70, -70, 110, -110, 150, -150, 180 }) do
+        local rad = math.rad(angDeg)
+        local dir = Vector3.new(
+            backFlat.X * math.cos(rad) - backFlat.Z * math.sin(rad),
+            0,
+            backFlat.X * math.sin(rad) + backFlat.Z * math.cos(rad)
+        )
+        for _, dist in ipairs({ 16, 22, 28 }) do
+            local p = primaryThreat.pos + dir * dist
+            table.insert(candidates, { pos = p, behindBonus = (math.abs(angDeg) <= 70) and 4 or 0 })
+        end
+    end
+
+    local bestPos = nil
+    local bestScore = -1
+    for _, cand in ipairs(candidates) do
+        local rel = fieldCF:PointToObjectSpace(cand.pos)
+        if math.abs(rel.X) <= maxX and math.abs(rel.Z) <= maxZ then
+            local clamped = fieldCF:PointToWorldSpace(Vector3.new(rel.X, 3, rel.Z))
+            local minD = math.huge
+            for _, th in ipairs(threats) do
+                local d1 = (Vector3.new(clamped.X, 0, clamped.Z) - Vector3.new(th.pos.X, 0, th.pos.Z)).Magnitude
+                local d2 = (Vector3.new(clamped.X, 0, clamped.Z) - Vector3.new(th.predPos.X, 0, th.predPos.Z)).Magnitude
+                minD = math.min(minD, d1, d2)
+            end
+            local score = minD + cand.behindBonus
+            if score > bestScore then
+                bestScore = score
+                bestPos = clamped
+            end
+        end
+    end
+
+    return bestPos
+end
+
+local function tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, isDangerous)
+    local now = os.clock()
+    if (now - lastMobTpAt) < 0.35 then return false end
+    local closing = dangerous.closing or 0
+    local attacking
+    if isDangerous ~= false then
+        attacking = (dangerous.dist < 18)
+            or (dangerous.predDist < 16)
+            or (closing > 12 and dangerous.dist < 26)
+    else
+        -- Regular mobs: teleport only when walking away is no longer enough
+        attacking = (dangerous.dist < 8)
+            or (dangerous.predDist < 7)
+            or (closing > 20 and dangerous.dist < 13)
+    end
+    if not attacking then return false end
+
+    local safePt = findSafeBehindMobPoint(fieldPart, threats, dangerous)
+    if safePt then
+        lastMobTpAt = now
+        pcall(function()
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.AssemblyAngularVelocity = Vector3.zero
+        end)
+        r.CFrame = CFrame.new(safePt.X, fieldPart.Position.Y + 3, safePt.Z)
+        return true
+    end
+    return false
+end
+
+local function findReadyMobQuestTarget()
+    local mobTargets = state.assessment.mobQuestTargets or {}
+    if #mobTargets == 0 then
+        activeMobQuestLock = nil
+        return nil
+    end
+
+    -- Не даём разным квестам на мобов перебивать друг друга: держимся за один квест, пока его готовые мобы не закончатся
+    local chosenQuest = activeMobQuestLock
+    local hasLocked = false
+    if chosenQuest then
+        for _, mt in ipairs(mobTargets) do
+            if mt.questName == chosenQuest then
+                hasLocked = true
+                break
+            end
+        end
+    end
+    if not hasLocked then
+        chosenQuest = mobTargets[1].questName
+        activeMobQuestLock = chosenQuest
+    end
+
+    local function findForQuest(qFilter)
+        local needed = {}
+        for _, mt in ipairs(mobTargets) do
+            if not qFilter or mt.questName == qFilter then
+                needed[mt.monsterType] = mt
+            end
+        end
+
+        local spawners = workspace:FindFirstChild("MonsterSpawners")
+        if not spawners then return nil end
+
+        local stats = getClientStats()
+        local mtimes = (stats and type(stats.MonsterTimes) == "table") and stats.MonsterTimes or {}
+        local srvNow = math.floor(workspace:GetServerTimeNow())
+        local bees = state.assessment.beeCount
+
+        for _, sp in ipairs(spawners:GetChildren()) do
+            local mtObj = sp:FindFirstChild("MonsterType")
+            local mtype = mtObj and tostring(mtObj.Value)
+            if mtype and needed[mtype] and not isSpawnerOnCooldown(sp, mtimes, srvNow) then
+                local lastKill = tonumber(mtimes[sp.Name]) or 0
+                local zoneObj = sp:FindFirstChild("Zone") or sp:FindFirstChild("Territory")
+                local targetPart = zoneObj and zoneObj.Value
+                local fieldName = nil
+                if type(targetPart) == "string" then
+                    if getFieldPart(targetPart) then
+                        fieldName = targetPart
+                    end
+                elseif typeof(targetPart) == "Instance" and targetPart:IsA("BasePart") then
+                    if getFieldPart(targetPart.Name) then
+                        fieldName = targetPart.Name
+                    else
+                        local bestF, bestD = nil, 120
+                        for _, f in ipairs(FIELDS) do
+                            local fp = getFieldPart(f.name)
+                            if fp then
+                                local d = (fp.Position - targetPart.Position).Magnitude
+                                if d < bestD then
+                                    bestD = d
+                                    bestF = f.name
+                                end
+                            end
+                        end
+                        fieldName = bestF
+                    end
+                end
+                if fieldName and isFieldUnlocked(fieldName, bees) then
+                    return {
+                        spawnerName = sp.Name,
+                        fieldName = fieldName,
+                        monsterType = mtype,
+                        quest = needed[mtype],
+                        lastKill = lastKill,
+                    }
+                end
+            end
+        end
+        return nil
+    end
+
+    local res = findForQuest(chosenQuest)
+    if res then return res end
+    -- Если по залоченному квесту все мобы на кд, проверяем остальные квесты на мобов
+    res = findForQuest(nil)
+    if res then
+        activeMobQuestLock = res.quest.questName
+        return res
+    end
+    activeMobQuestLock = nil
+    return nil
+end
+
+local function huntMobQuestStep(mobTarget)
+    local fieldPart = getFieldPart(mobTarget.fieldName)
+    if not fieldPart then return end
+
+    local fieldCF = fieldPart.CFrame
+    updateFieldOutline(fieldPart)
+    teleportTo(fieldCF)
+    task.wait(0.25)
+
+    local startAt = os.clock()
+    local prevMobPositions = {}
+    local lastDt = 0.016
+    local patrolAngle = 0
+    local sawThreat = false
+    local clearSince = nil
+
+    while state.alive and state.running do
+        local elapsed = os.clock() - startAt
+        if elapsed > 35 then break end
+
+        local _, r, h = getCharacter()
+        if not r or not h then break end
+        if h.WalkSpeed ~= CONFIG.FieldWalkSpeed then
+            h.WalkSpeed = CONFIG.FieldWalkSpeed
+        end
+
+        local threats = getFieldThreats(fieldPart, r.Position, prevMobPositions, lastDt)
+        if #threats > 0 then
+            sawThreat = true
+            clearSince = nil
+            local dangerous = hasDangerousThreat(threats, state.assessment.beeCount)
+            local nt = threats[1]
+            if (dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true))
+                or tryDodgeDangerousMobByTp(r, fieldPart, threats, nt, false)
+            then
+                local who = (dangerous or nt).name
+                state.status = string.format("ТП за спину: %s (%s)", who, mobTarget.fieldName)
+                state.reason = string.format("Атака %s — телепорт в безопасную точку за спину", who)
+            else
+                state.status = string.format("Квест-моб: %s (%s)", mobTarget.monsterType, mobTarget.fieldName)
+                state.reason = string.format("Квест %s (%s) — ждём пчёл и доджим",
+                    mobTarget.quest.npc, mobTarget.quest.questName)
+                if nt.dist < 26 or nt.predDist < 24 or (nt.closing or 0) > 10 then
+                    h:MoveTo(computeDodgePoint(fieldPart, r.Position, threats))
+                    if nt.dist < 14 then h.Jump = true end
+                else
+                    local radius = math.min(fieldPart.Size.X, fieldPart.Size.Z) * 0.25
+                    local offset = Vector3.new(math.cos(patrolAngle) * radius, 0, math.sin(patrolAngle) * radius)
+                    h:MoveTo(fieldCF.Position + offset)
+                end
+            end
+        else
+            if sawThreat then
+                clearSince = clearSince or os.clock()
+                if os.clock() - clearSince >= 1.5 then
+                    -- Собираем лут с убитых мобов перед улетом
+                    state.status = "Сбор лута: " .. mobTarget.fieldName
+                    state.reason = "Собираем дроп с убитых мобов перед улётом"
+                    task.wait(0.35)
+                    local lootEnd = os.clock() + 3.5
+                    local lootIgnored = {}
+                    while state.alive and state.running and os.clock() < lootEnd do
+                        local _, lr, lh = getCharacter()
+                        if not lr or not lh then break end
+                        local lnow = os.clock()
+                        tryTeleportRareTokens(fieldPart, lootIgnored, lnow)
+                        local tok = findNearestToken(fieldPart, lootIgnored, nil)
+                        if not tok then break end
+                        lh:MoveTo(Vector3.new(tok.Position.X, math.min(tok.Position.Y, fieldCF.Position.Y + 4), tok.Position.Z))
+                        local fd = (Vector3.new(tok.Position.X, 0, tok.Position.Z) - Vector3.new(lr.Position.X, 0, lr.Position.Z)).Magnitude
+                        if fd <= 5.5 then
+                            lootIgnored[tok] = lnow + 12
+                        end
+                        RunService.Heartbeat:Wait()
+                    end
+                    break
+                end
+            elseif elapsed >= 4.5 then
+                mobSpawnerCooldownUntil[mobTarget.spawnerName] = os.clock() + 45
+                break
+            end
+            state.status = string.format("Ожидание моба: %s (%s)", mobTarget.monsterType, mobTarget.fieldName)
+            state.reason = string.format("Квест %s (%s)", mobTarget.quest.npc, mobTarget.quest.questName)
+            local radius = math.min(fieldPart.Size.X, fieldPart.Size.Z) * 0.2
+            local offset = Vector3.new(math.cos(patrolAngle) * radius, 0, math.sin(patrolAngle) * radius)
+            h:MoveTo(fieldCF.Position + offset)
+        end
+
+        lastDt = RunService.Heartbeat:Wait()
+        patrolAngle += lastDt * 1.6
+    end
+end
+
+local function farmFieldStep()
+    -- Прерываемся на квестовых мобов, если их спавнеры не на кд
+    local mobTarget = findReadyMobQuestTarget()
+    if mobTarget then
+        huntMobQuestStep(mobTarget)
+        assessAccount()
+        return
+    end
+    local fieldName, fieldReason = chooseBestField()
+    state.targetField = fieldName
+    local fieldPart = getFieldPart(fieldName)
+    if not fieldPart then
+        state.status = "Поле не найдено: " .. tostring(fieldName)
+        state.reason = "Ожидание загрузки FlowerZones"
+        task.wait(1)
+        return
+    end
+
+    local fieldCF = fieldPart.CFrame
+    updateFieldOutline(fieldPart)
+    local _, root, hum = getCharacter()
+    if not root or not hum then
+        state.status = "Ожидание персонажа..."
+        state.reason = "Персонаж еще не заспавнился"
+        task.wait(0.5)
+        return
+    end
+
+    -- Телепорт на поле, если мы далеко от него
+    if (root.Position - fieldCF.Position).Magnitude > 65 then
+        state.status = "Телепорт на поле: " .. fieldName
+        state.reason = fieldReason
+        teleportTo(fieldCF)
+        task.wait(0.15)
+    end
+
+    local patrolAngle = 0
+    local lastQuestCheck = os.clock()
+    local lastToolAt = 0
+    local currentToken = nil
+    local tokenPickedAt = 0
+    local ignoredTokens = {}
+    local lastProgressPos = root.Position
+    local lastProgressAt = os.clock()
+    local prevMobPositions = {}
+    local lastDt = 0.016
+    local readyMobs, _, readyMobNames = getFieldMonsterTimers(fieldPart)
+    local arrivedAt = os.clock()
+
+    while state.alive and state.running do
+        local honey, pollen, capacity = readStats()
+        state.assessment.honey = honey
+        state.assessment.pollen = pollen
+        state.assessment.capacity = capacity
+
+        if capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold then
+            convertPollenAtHive()
+            autoBuyEquipment()
+            autoBuyAndHatchBees()
+            claimDispensersAndClock()
+            feedTreatsForQuestIfNeeded()
+            claimReadyBadges()
+            assessAccount()
+            -- Если какой-то квест уже готов к сдаче или прошло 90 с — идем к NPC
+            local hasReadyQuest = false
+            for _, qt in ipairs(state.assessment.questTargets or {}) do
+                if qt.canComplete then
+                    hasReadyQuest = true
+                    break
+                end
+            end
+            if hasReadyQuest or (os.clock() - lastQuestCheck > 90) then
+                lastQuestCheck = os.clock()
+                interactWithQuestNPCs()
+                assessAccount()
+            end
+            break
+        end
+
+        local _, r, h = getCharacter()
+        if not r or not h then break end
+
+        -- Увеличенный мувспид принудительно каждый кадр, чтобы игра не сбрасывала
+        if h.WalkSpeed ~= CONFIG.FieldWalkSpeed then
+            h.WalkSpeed = CONFIG.FieldWalkSpeed
+        end
+
+        local now = os.clock()
+        if now - lastQuestCheck >= 5 then
+            lastQuestCheck = now
+            local stats = getClientStats()
+            local qmod = getQuestsModule()
+            if stats and qmod then
+                local readyToTurnIn = false
+                for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
+                    local okC, canC = pcall(function() return qmod:CanComplete(aq.Name, stats) end)
+                    if okC and canC then
+                        readyToTurnIn = true
+                        break
+                    end
+                end
+                if readyToTurnIn then
+                    interactWithQuestNPCs()
+                    claimReadyBadges()
+                    assessAccount()
+                    break
+                end
+            end
+            assessAccount()
+            local nextBestField = chooseBestField()
+            if nextBestField and nextBestField ~= fieldName then
+                break
+            end
+            if findReadyMobQuestTarget() then
+                break
+            end
+        end
+
+        tryTeleportRareTokens(fieldPart, ignoredTokens, now)
+
+        if now - lastToolAt >= 0.12 then
+            lastToolAt = now
+            activateTool()
+        end
+
+        if (r.Position - lastProgressPos).Magnitude >= 1.2 then
+            lastProgressPos = r.Position
+            lastProgressAt = now
+        elseif now - lastProgressAt >= 0.65 then
+            -- Застряли (бамбук/стенка/недостижимый токен): пропускаем текущий токен и пробуем перепрыгнуть
+            if currentToken then
+                ignoredTokens[currentToken] = now + 8
+                currentToken = nil
+            end
+            h.Jump = true
+            lastProgressPos = r.Position
+            lastProgressAt = now
+        end
+
+        local threats = getFieldThreats(fieldPart, r.Position, prevMobPositions, lastDt)
+        local dangerous = hasDangerousThreat(threats, state.assessment.beeCount)
+        local nearestThreat = threats[1]
+        local inDanger = nearestThreat and (nearestThreat.dist < 26
+            or nearestThreat.predDist < 24
+            or ((nearestThreat.closing or 0) > 10 and nearestThreat.dist < 40))
+
+        -- Если на поле по таймеру готовы мобы и мы только что телепортировались, двигаемся по кругу пока пчёлы долетят
+        local waitingForBees = (readyMobs > 0) and (#threats == 0) and ((now - arrivedAt) < 3.5)
+
+        if currentToken then
+            local flatDist = (Vector3.new(currentToken.Position.X, 0, currentToken.Position.Z)
+                - Vector3.new(r.Position.X, 0, r.Position.Z)).Magnitude
+            if flatDist <= 5.5 then
+                -- Пробежали через токен один раз — помечаем собранным, чтобы не тыкаться повторно
+                ignoredTokens[currentToken] = now + 12
+                currentToken = nil
+            end
+        end
+
+        if currentToken and (now - tokenPickedAt) > 2.5 then
+            ignoredTokens[currentToken] = now + 6
+            currentToken = nil
+        end
+
+        -- Быстрая проверка текущего токена: если собран/исчез или рядом моб — ищем безопасный следующий
+        if not isTokenValid(currentToken, fieldPart, ignoredTokens, now)
+            or isNearThreat(currentToken.Position, threats, 16)
+            or not isPathSafe(r.Position, currentToken.Position, threats, 9)
+        then
+            currentToken = findNearestToken(fieldPart, ignoredTokens, threats)
+            tokenPickedAt = now
+        end
+
+        local tpFrom = nil
+        if dangerous and tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, true) then
+            tpFrom = dangerous
+        elseif nearestThreat and tryDodgeDangerousMobByTp(r, fieldPart, threats, nearestThreat, false) then
+            tpFrom = nearestThreat
+        end
+        if tpFrom then
+            currentToken = nil
+            state.status = "ТП за спину: " .. fieldName
+            state.reason = string.format("Атака %s — телепорт в безопасную точку за спину", tpFrom.name)
+        elseif inDanger then
+            state.status = "Додж мобов: " .. fieldName
+            state.reason = string.format("Моб %s (%.0f st) — уклонение, пока пчёлы бьют",
+                nearestThreat.name, nearestThreat.dist)
+            local dodgePt = computeDodgePoint(fieldPart, r.Position, threats)
+            h:MoveTo(dodgePt)
+            if nearestThreat.dist < 14 then
+                h.Jump = true
+            end
+        elseif currentToken then
+            state.status = (#threats > 0) and ("Кайт + токены: " .. fieldName) or ("Сбор токенов: " .. fieldName)
+            state.reason = (#threats > 0)
+                and string.format("На поле моб %s (%.0f st) | %s", nearestThreat.name, nearestThreat.dist, fieldReason)
+                or fieldReason
+            local tp = currentToken.Position
+            h:MoveTo(Vector3.new(tp.X, math.min(tp.Y, fieldCF.Position.Y + 4), tp.Z))
+        else
+            if waitingForBees then
+                state.status = "Ждём пчёл (мобы): " .. fieldName
+                state.reason = string.format("Таймер мобов готов (%s) — кайтим до прилёта пчёл", readyMobNames)
+            else
+                state.status = "Фарм пыльцы: " .. fieldName
+                state.reason = fieldReason
+            end
+            local radius = math.min(fieldPart.Size.X, fieldPart.Size.Z) * 0.3
+            local offset = Vector3.new(math.cos(patrolAngle) * radius, 0, math.sin(patrolAngle) * radius)
+            h:MoveTo(fieldCF.Position + offset)
+        end
+
+        -- Если улетели за пределы поля — телепорт обратно в центр поля
+        if (r.Position - fieldCF.Position).Magnitude > CONFIG.TokenSearchRadius + 15 then
+            teleportTo(fieldCF)
+        end
+
+        lastDt = RunService.Heartbeat:Wait()
+        patrolAngle += lastDt * 1.4
+    end
+
+    -- Возвращаем нормальную скорость при остановке
+    local _, _, h2 = getCharacter()
+    if h2 then h2.WalkSpeed = CONFIG.NormalWalkSpeed end
+end
+
+--------------------------------------------------------------------------------
+-- ПРОСТОЙ GUI (СТАТУС ОЦЕНКИ + ПЕРЕКЛЮЧАТЕЛЬ РАЗВИТИЯ)
+--------------------------------------------------------------------------------
+local pgui = player:WaitForChild("PlayerGui")
+local oldGui = pgui:FindFirstChild("BSS_FuzzyAlt_Gui")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "BSS_FuzzyAlt_Gui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = pgui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(360, 345)
+frame.Position = UDim2.new(0, 20, 0.5, -172)
+frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(70, 130, 220)
+stroke.Thickness = 1.5
+stroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 0, 32)
+title.Position = UDim2.fromOffset(12, 6)
+title.BackgroundTransparency = 1
+title.Text = "BSS Fuzzy Alt — Автопрокачка"
+title.TextColor3 = Color3.fromRGB(235, 240, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(26, 26)
+closeBtn.Position = UDim2.new(1, -32, 0, 8)
+closeBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 58)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 13
+closeBtn.Parent = frame
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Size = UDim2.new(1, -24, 0, 198)
+infoLabel.Position = UDim2.fromOffset(12, 42)
+infoLabel.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+infoLabel.TextColor3 = Color3.fromRGB(215, 222, 240)
+infoLabel.Font = Enum.Font.Code
+infoLabel.TextSize = 12
+infoLabel.TextWrapped = true
+infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+infoLabel.Text = "Сканирование..."
+infoLabel.Parent = frame
+Instance.new("UICorner", infoLabel).CornerRadius = UDim.new(0, 8)
+
+local pad = Instance.new("UIPadding")
+pad.PaddingLeft = UDim.new(0, 8)
+pad.PaddingRight = UDim.new(0, 8)
+pad.PaddingTop = UDim.new(0, 6)
+pad.Parent = infoLabel
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(1, -24, 0, 38)
+toggleBtn.Position = UDim2.fromOffset(12, 250)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 82)
+toggleBtn.Text = "Развитие: ВЫКЛ (Нажми для старта)"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 14
+toggleBtn.Parent = frame
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
+
+local rescanBtn = Instance.new("TextButton")
+rescanBtn.Size = UDim2.new(0.5, -16, 0, 32)
+rescanBtn.Position = UDim2.fromOffset(12, 298)
+rescanBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 74)
+rescanBtn.Text = "Пересканировать"
+rescanBtn.TextColor3 = Color3.fromRGB(230, 235, 250)
+rescanBtn.Font = Enum.Font.GothamSemibold
+rescanBtn.TextSize = 12
+rescanBtn.Parent = frame
+Instance.new("UICorner", rescanBtn).CornerRadius = UDim.new(0, 6)
+
+local speedBtn = Instance.new("TextButton")
+speedBtn.Size = UDim2.new(0.5, -16, 0, 32)
+speedBtn.Position = UDim2.new(0.5, 4, 0, 298)
+speedBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 74)
+speedBtn.Text = "Скорость: " .. CONFIG.FieldWalkSpeed
+speedBtn.TextColor3 = Color3.fromRGB(230, 235, 250)
+speedBtn.Font = Enum.Font.GothamSemibold
+speedBtn.TextSize = 12
+speedBtn.Parent = frame
+Instance.new("UICorner", speedBtn).CornerRadius = UDim.new(0, 6)
+
+local function refreshGui()
+    local a = state.assessment
+    infoLabel.Text = string.format(
+        "Статус: %s\nПричина: %s\nФаза: %s\nПчелы: %d/%d (Gifted:%d Fuzzy:%d)\nМед: %s | Пыльца: %s/%s\nЭкип: %s | %s | %s\nКвесты: %s\nЦель: %s",
+        state.status,
+        state.reason,
+        state.phase,
+        a.beeCount, a.maxSlots, a.giftedCount, a.fuzzyCount,
+        formatNumber(a.honey), formatNumber(a.pollen), formatNumber(a.capacity),
+        a.tool, a.bag, a.mask,
+        a.questSummary,
+        a.nextGoal
+    )
+
+    if state.running then
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(205, 65, 65)
+        toggleBtn.Text = "Развитие: ВКЛ (Нажми для паузы)"
+    else
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 82)
+        toggleBtn.Text = "Развитие: ВЫКЛ (Нажми для старта)"
+    end
+    speedBtn.Text = "Скорость: " .. CONFIG.FieldWalkSpeed
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+    state.running = not state.running
+    if not state.running then
+        state.status = "На паузе"
+        local _, _, h = getCharacter()
+        if h then h.WalkSpeed = CONFIG.NormalWalkSpeed end
+    else
+        state.status = "Запуск развития..."
+    end
+    refreshGui()
+end)
+
+rescanBtn.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        assessAccount()
+        refreshGui()
+    end)
+end)
+
+speedBtn.MouseButton1Click:Connect(function()
+    local speeds = { 55, 70, 85, 100 }
+    local idx = 1
+    for i, s in ipairs(speeds) do
+        if s == CONFIG.FieldWalkSpeed then
+            idx = (i % #speeds) + 1
+            break
+        end
+    end
+    CONFIG.FieldWalkSpeed = speeds[idx]
+    refreshGui()
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    if _G.BSS_FuzzyAlt and _G.BSS_FuzzyAlt.Destroy then
+        _G.BSS_FuzzyAlt.Destroy()
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- ANTI-AFK (left mouse click via VirtualUser on Idled + every 15 minutes)
+--------------------------------------------------------------------------------
+local VirtualUser = game:GetService("VirtualUser")
+
+-- Click point: screen center, away from the script GUI on the left
+local function getScreenCenter()
+    local cam = workspace.CurrentCamera
+    if cam then
+        local vp = cam.ViewportSize
+        return vp.X * 0.5, vp.Y * 0.5
+    end
+    return 500, 400
+end
+
+local function antiAfkPing()
+    local x, y = getScreenCenter()
+    -- Left click via VirtualUser (works even without VirtualInputManager)
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(Vector2.new(x, y))
+    end)
+    -- Left click via VirtualInputManager
+    clickAt(x, y)
+end
+
+-- 1) React to Roblox's own idle detection
+local antiAfkConn = player.Idled:Connect(function()
+    if state.alive then
+        antiAfkPing()
+    end
+end)
+
+-- 2) Periodic click every CONFIG.AntiAfkInterval seconds
+task.spawn(function()
+    local nextClick = os.clock() + CONFIG.AntiAfkInterval
+    while state.alive do
+        if os.clock() >= nextClick then
+            antiAfkPing()
+            nextClick = os.clock() + CONFIG.AntiAfkInterval
+        end
+        task.wait(5)
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- ЗАПУСК: ОЦЕНКА + ОСНОВНОЙ ЦИКЛ
+--------------------------------------------------------------------------------
+_G.BSS_FuzzyAlt = {
+    State = state,
+    Config = CONFIG,
+    Assess = assessAccount,
+    Destroy = function()
+        state.alive = false
+        state.running = false
+        if antiAfkConn then
+            antiAfkConn:Disconnect()
+            antiAfkConn = nil
+        end
+        clearFieldOutline()
+        local _, _, h = getCharacter()
+        if h then h.WalkSpeed = CONFIG.NormalWalkSpeed end
+        if screenGui and screenGui.Parent then
+            screenGui:Destroy()
+        end
+    end,
+}
+
+-- 1. При заходе оцениваем аккаунт
+task.spawn(function()
+    if not findPlayerHive() then
+        state.status = "Поиск свободного улья..."
+        refreshGui()
+        claimFreeHiveIfNeeded()
+    end
+    claimReadyBadges()
+    assessAccount()
+    refreshGui()
+end)
+
+-- 2. Фоновое обновление GUI
+task.spawn(function()
+    while state.alive do
+        local honey, pollen, capacity = readStats()
+        state.assessment.honey = honey
+        state.assessment.pollen = pollen
+        state.assessment.capacity = capacity
+        refreshGui()
+        task.wait(0.4)
+    end
+end)
+
+-- 3. Основной цикл развития (активен, когда переключатель ВКЛ)
+local beesCheckedAtStart = false
+task.spawn(function()
+    while state.alive do
+        if state.running then
+            local okLoop, errLoop = xpcall(function()
+                if not findPlayerHive() then
+                    claimFreeHiveIfNeeded()
+                    assessAccount()
+                end
+                redeemSafeStarterCodes()
+                if not beesCheckedAtStart then
+                    beesCheckedAtStart = true
+                    autoBuyEquipment()
+                    autoBuyAndHatchBees()
+                    claimDispensersAndClock()
+                end
+                farmFieldStep()
+            end, debug.traceback)
+            if not okLoop then
+                state.status = "Ошибка цикла (повтор через 1с)"
+                state.reason = tostring(errLoop)
+                task.wait(1)
+            end
+        else
+            task.wait(0.25)
+        end
+    end
+end)
+
+return "BSS Fuzzy Alt GUI loaded"
