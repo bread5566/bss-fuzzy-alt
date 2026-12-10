@@ -30,6 +30,9 @@ local CONFIG = {
     TokenSearchRadius = 95,       -- радиус поиска токенов от центра поля
     PreferBlueOnMidgame = true,   -- приоритет синих полей на этапе Bubble/Diamond Mask
     AntiAfkInterval = 15 * 60,    -- anti-AFK click interval, seconds
+    AvoidDeadlyMobsUntilBees = 35, -- below this bee count leave fields with Werewolf etc. instead of dodging
+    FieldAvoidSeconds = 150,      -- how long to stay away from a field where a deadly mob appeared
+    RetreatHealthFraction = 0.5,  -- teleport to hive when health drops below this while mobs are near
 }
 
 -- Все 23 поля и минимальное количество пчел для входа (из fields/README.md)
@@ -739,9 +742,27 @@ local NPC_QUEST_WEIGHT = {
     ["Brown Bear"]   = 40,
 }
 
+-- Mobs that cannot be dodged reliably on a weak account: leave the field instead
+local DEADLY_MOBS = { "werewolf", "king beetle", "tunnel bear", "coconut crab", "stump snail" }
+local fieldAvoidUntil = {}
+
+local function isDeadlyMob(mobName)
+    if state.assessment.beeCount >= CONFIG.AvoidDeadlyMobsUntilBees then return false end
+    local low = string.lower(tostring(mobName or ""))
+    for _, n in ipairs(DEADLY_MOBS) do
+        if string.find(low, n, 1, true) then return true end
+    end
+    return false
+end
+
+local function isFieldAvoided(fieldName)
+    local t = fieldAvoidUntil[fieldName]
+    return t ~= nil and os.clock() < t
+end
+
 local function isFieldUnlocked(fieldName, bees)
     local f = FIELD_BY_BEES[fieldName]
-    return f and bees >= f.bees and getFieldPart(fieldName) ~= nil
+    return f and bees >= f.bees and getFieldPart(fieldName) ~= nil and not isFieldAvoided(fieldName)
 end
 
 local function isStumpSnailAlive()
@@ -841,7 +862,7 @@ local function chooseBestField()
 
     for _, fname in ipairs(preferredOrder) do
         for _, f in ipairs(FIELDS) do
-            if f.name == fname and bees >= f.bees and getFieldPart(fname) then
+            if f.name == fname and bees >= f.bees and getFieldPart(fname) and not isFieldAvoided(fname) then
                 return fname, phaseReason
             end
         end
@@ -1899,7 +1920,7 @@ local function findReadyMobQuestTarget()
         for _, sp in ipairs(spawners:GetChildren()) do
             local mtObj = sp:FindFirstChild("MonsterType")
             local mtype = mtObj and tostring(mtObj.Value)
-            if mtype and needed[mtype] and not isSpawnerOnCooldown(sp, mtimes, srvNow) then
+            if mtype and needed[mtype] and not isDeadlyMob(mtype) and not isSpawnerOnCooldown(sp, mtimes, srvNow) then
                 local lastKill = tonumber(mtimes[sp.Name]) or 0
                 local zoneObj = sp:FindFirstChild("Zone") or sp:FindFirstChild("Territory")
                 local targetPart = zoneObj and zoneObj.Value
@@ -1952,6 +1973,37 @@ local function findReadyMobQuestTarget()
     return nil
 end
 
+-- Teleport to the hive (mobs never go there) and wait for health to regenerate
+local function retreatToHive(reason)
+    local hive = state.assessment.hive or findPlayerHive()
+    local hiveCF = getHiveCFrame(hive)
+    if not hiveCF then return end
+    state.status = "Отступление к улью"
+    state.reason = reason
+    teleportTo(hiveCF)
+    local deadline = os.clock() + 20
+    while state.alive and state.running and os.clock() < deadline do
+        local _, _, h = getCharacter()
+        if not h or h.Health <= 0 then break end
+        if h.Health >= h.MaxHealth * 0.9 then break end
+        task.wait(0.5)
+    end
+end
+
+-- Returns a reason string if the field must be abandoned right now
+local function checkMustLeaveField(fieldName, threats, hum)
+    for _, th in ipairs(threats) do
+        if isDeadlyMob(th.name) then
+            fieldAvoidUntil[fieldName] = os.clock() + CONFIG.FieldAvoidSeconds
+            return string.format("На поле %s — уходим с %s на %d с", th.name, fieldName, CONFIG.FieldAvoidSeconds)
+        end
+    end
+    if hum and #threats > 0 and hum.Health > 0 and hum.Health < hum.MaxHealth * CONFIG.RetreatHealthFraction then
+        return string.format("Мало HP (%d%%) рядом с %s — отходим лечиться", math.floor(hum.Health / hum.MaxHealth * 100), threats[1].name)
+    end
+    return nil
+end
+
 local function huntMobQuestStep(mobTarget)
     local fieldPart = getFieldPart(mobTarget.fieldName)
     if not fieldPart then return end
@@ -1979,6 +2031,12 @@ local function huntMobQuestStep(mobTarget)
         end
 
         local threats = getFieldThreats(fieldPart, r.Position, prevMobPositions, lastDt)
+        local leaveReason = checkMustLeaveField(mobTarget.fieldName, threats, h)
+        if leaveReason then
+            mobSpawnerCooldownUntil[mobTarget.spawnerName] = os.clock() + CONFIG.FieldAvoidSeconds
+            retreatToHive(leaveReason)
+            break
+        end
         if #threats > 0 then
             sawThreat = true
             clearSince = nil
@@ -2093,6 +2151,15 @@ local function farmFieldStep()
     local lastDt = 0.016
     local readyMobs, _, readyMobNames = getFieldMonsterTimers(fieldPart)
     local arrivedAt = os.clock()
+    for name in string.gmatch(readyMobNames or "", "[^,]+") do
+        if isDeadlyMob(name) then
+            -- Deadly mob is about to spawn here: do not even start farming this field
+            fieldAvoidUntil[fieldName] = os.clock() + CONFIG.FieldAvoidSeconds
+            state.status = "Пропуск поля: " .. fieldName
+            state.reason = string.format("Готов спавн %s — выбираем другое поле", name)
+            return
+        end
+    end
 
     while state.alive and state.running do
         local honey, pollen, capacity = readStats()
@@ -2185,6 +2252,11 @@ local function farmFieldStep()
         end
 
         local threats = getFieldThreats(fieldPart, r.Position, prevMobPositions, lastDt)
+        local leaveReason = checkMustLeaveField(fieldName, threats, h)
+        if leaveReason then
+            retreatToHive(leaveReason)
+            break
+        end
         local dangerous = hasDangerousThreat(threats, state.assessment.beeCount)
         local nearestThreat = threats[1]
         local inDanger = nearestThreat and (nearestThreat.dist < 26
