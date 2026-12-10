@@ -497,10 +497,16 @@ local function getBadgesModule()
     return cachedBadgesMod
 end
 
+-- Badges module (checked live): CheckIfSetIsReadyToCollect(setName, stats) and
+-- ClientCollect(setName) are plain functions (a ":" call shifts the arguments and always
+-- returned false). Readiness is read from the server copy of the stats, because the client
+-- cache lags behind just like quest progress does.
+local lastBadgeClaimAt = 0
 local function claimReadyBadges()
     local bmod = getBadgesModule()
-    local stats = getClientStats()
-    if not bmod or not stats then return 0 end
+    if not bmod then return 0 end
+    local stats = getQuestStats(0)
+    if not stats then return 0 end
 
     local okSets, sets = pcall(function() return bmod:GetOrderedSets() end)
     if not okSets or type(sets) ~= "table" then return 0 end
@@ -510,16 +516,31 @@ local function claimReadyBadges()
         before[k] = tonumber(v) or 0
     end
 
+    local tried = 0
     for _, setData in ipairs(sets) do
         local sname = type(setData) == "table" and (setData.Name or setData.ID) or tostring(setData)
         if sname and sname ~= "" then
-            -- CheckIfSetIsReadyToCollect может возвращать false для Playtime, но серверный BadgeEvent:FireServer("Collect", sname) забирает корректно
-            fireEvent("BadgeEvent", "Collect", sname)
+            local okR, ready = pcall(bmod.CheckIfSetIsReadyToCollect, sname, stats)
+            -- Playtime can report false and still be collectable, so unknown/false sets are
+            -- still asked for once every 10 minutes
+            if (okR and ready) or os.clock() - lastBadgeClaimAt > 600 then
+                tried += 1
+                local okC = type(bmod.ClientCollect) == "function"
+                    and okR and ready
+                    and pcall(bmod.ClientCollect, sname)
+                if not okC then
+                    fireEvent("BadgeEvent", "Collect", sname)
+                end
+            end
         end
     end
+    if os.clock() - lastBadgeClaimAt > 600 then
+        lastBadgeClaimAt = os.clock()
+    end
+    if tried == 0 then return 0 end
 
-    task.wait(0.25)
-    local afterStats = getClientStats()
+    task.wait(0.5)
+    local afterStats = getQuestStats(0)
     local claimed = 0
     if afterStats and type(afterStats.Badges) == "table" then
         for k, v in pairs(afterStats.Badges) do
