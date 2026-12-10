@@ -1899,102 +1899,117 @@ local GEAR_UPGRADES = {
 
 local gearSkipUntil = {}
 
--- Reads real shop prices from the game's own ModuleScripts in ReplicatedStorage.
--- Falls back to the hardcoded cost in GEAR_UPGRADES when an item is not found.
-local priceIndex = nil
-local priceIndexBuiltAt = 0
-local PRICE_MODULE_HINTS = { "collector", "accessor", "item", "shop", "gear", "backpack", "container", "equip" }
-local COST_FIELDS = { "Cost", "Costs", "Price", "HoneyCost", "ShopCost", "Ingredients", "Recipe" }
+-- Real shop prices come from the game's own item modules:
+--   ReplicatedStorage.Accessories.Get(name) -> { Cost = 22000, Ingredients = { {"SoftWax", 1}, ... } }
+--   ReplicatedStorage.Collectors.Get(name)  -> same shape for tools
+-- These modules must be required with a normal LocalScript identity (2), otherwise
+-- their nested requires fail with "Cannot require a non-RobloxScript module".
+-- The hardcoded cost in GEAR_UPGRADES is only a fallback.
+local setIdentity = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
+local itemModules = nil
+local priceCache = {}
 
-local function parseCost(def)
-    local honey, ingredients = nil, {}
-    local function addEntry(name, amount)
-        amount = tonumber(amount)
-        if not name or not amount then return end
-        if string.lower(tostring(name)) == "honey" then
-            honey = (honey or 0) + amount
-        else
-            ingredients[tostring(name)] = (ingredients[tostring(name)] or 0) + amount
-        end
-    end
-    for _, field in ipairs(COST_FIELDS) do
-        local v = def[field]
-        if type(v) == "number" then
-            honey = (honey or 0) + v
-        elseif type(v) == "table" then
-            for k, item in pairs(v) do
-                if type(k) == "string" and type(item) == "number" then
-                    addEntry(k, item)
-                elseif type(item) == "table" then
-                    addEntry(item.Type or item.Name or item.Item or item.Category, item.Amount or item.Count or item.Value)
-                end
-            end
-        end
-    end
-    return honey, ingredients
+-- Runs fn in a thread with LocalScript identity, waits up to 2 s
+local function runAsLocalScript(fn)
+    local done, ok, res = false, false, nil
+    task.spawn(function()
+        if setIdentity then pcall(setIdentity, 2) end
+        ok, res = pcall(fn)
+        done = true
+    end)
+    local deadline = os.clock() + 2
+    while not done and os.clock() < deadline do task.wait() end
+    return done and ok, res
 end
 
-local function buildPriceIndex()
-    local wanted = {}
-    for _, g in ipairs(GEAR_UPGRADES) do wanted[g.name] = true end
-    local index = {}
-    local seen = {}
-
-    local function walk(t, depth, keyName, source)
-        if depth > 6 or seen[t] then return end
-        seen[t] = true
-        local nm = (type(rawget(t, "Name")) == "string" and rawget(t, "Name")) or keyName
-        if nm and wanted[nm] and not index[nm] then
-            local honey, ingredients = parseCost(t)
-            if honey and honey > 0 then
-                index[nm] = { honey = honey, ingredients = ingredients, source = source }
-            end
-        end
-        for k, v in pairs(t) do
-            if type(v) == "table" then
-                walk(v, depth + 1, type(k) == "string" and k or nil, source)
+local function getItemModules()
+    if itemModules then return itemModules end
+    itemModules = {}
+    for _, name in ipairs({ "Accessories", "Collectors" }) do
+        local m = ReplicatedStorage:FindFirstChild(name)
+        if m then
+            local ok, mod = runAsLocalScript(function() return require(m) end)
+            if ok and type(mod) == "table" then
+                table.insert(itemModules, mod)
             end
         end
     end
+    return itemModules
+end
 
-    for _, mod in ipairs(ReplicatedStorage:GetDescendants()) do
-        if mod:IsA("ModuleScript") then
-            local low = string.lower(mod.Name)
-            local match = false
-            for _, hint in ipairs(PRICE_MODULE_HINTS) do
-                if string.find(low, hint, 1, true) then match = true break end
+-- Ingredients come as { {"SoftWax", 1}, {"Pineapple", 150} }; other shapes are tolerated too
+local function parseIngredients(list)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for k, v in pairs(list) do
+        if type(v) == "table" then
+            local name = v[1] or v.Type or v.Name or v.Item
+            local amount = tonumber(v[2] or v.Amount or v.Count)
+            if name and amount then
+                out[tostring(name)] = (out[tostring(name)] or 0) + amount
             end
-            if match then
-                local ok, data = pcall(require, mod)
-                if ok and type(data) == "table" then
-                    pcall(walk, data, 0, nil, mod:GetFullName())
-                end
+        elseif type(k) == "string" and tonumber(v) then
+            out[k] = (out[k] or 0) + tonumber(v)
+        end
+    end
+    return out
+end
+
+local function lookupGameItem(name)
+    for _, mod in ipairs(getItemModules()) do
+        local getter = rawget(mod, "Get")
+        if type(getter) == "function" then
+            -- Get is a plain function in Accessories; try method style as well just in case
+            local ok, def = runAsLocalScript(function() return getter(name) end)
+            if not (ok and type(def) == "table") then
+                ok, def = runAsLocalScript(function() return getter(mod, name) end)
+            end
+            if ok and type(def) == "table" and tonumber(def.Cost) then
+                return {
+                    honey = tonumber(def.Cost),
+                    ingredients = parseIngredients(def.Ingredients),
+                }
             end
         end
     end
-    return index
+    return nil
 end
 
 local function getGearPrice(g)
-    if not priceIndex or (next(priceIndex) == nil and os.clock() - priceIndexBuiltAt > 60) then
-        priceIndex = buildPriceIndex()
-        priceIndexBuiltAt = os.clock()
+    local cached = priceCache[g.name]
+    if cached == nil then
+        cached = lookupGameItem(g.name) or false
+        priceCache[g.name] = cached
     end
-    local info = priceIndex[g.name]
-    if info then
-        return info.honey, info.ingredients, "game"
+    if cached then
+        return cached.honey, cached.ingredients, "game"
     end
     return g.cost, {}, "table"
 end
 
+-- Which shop actually sells the item (workspace.Shops.<Shop>.Items.<Item>)
+local function findShopFor(itemName, fallback)
+    local shops = workspace:FindFirstChild("Shops")
+    if shops then
+        for _, sh in ipairs(shops:GetChildren()) do
+            local items = sh:FindFirstChild("Items")
+            if items and items:FindFirstChild(itemName) then
+                return sh.Name
+            end
+        end
+    end
+    return fallback
+end
+
 -- Prints what prices were found (open the console with F9)
 local function dumpGearPrices()
-    priceIndex = nil
+    priceCache = {}
+    itemModules = nil
     for _, g in ipairs(GEAR_UPGRADES) do
         local honey, ingredients, src = getGearPrice(g)
         local ing = {}
         for k, v in pairs(ingredients) do table.insert(ing, k .. " x" .. v) end
-        print(string.format("[BSS] %-22s %12s honey  [%s] %s", g.name, formatNumber(honey), src, table.concat(ing, ", ")))
+        print(string.format("[BSS] %-22s %12s honey  [%s] shop=%s  %s", g.name, formatNumber(honey), src, tostring(findShopFor(g.name, g.shop)), table.concat(ing, ", ")))
     end
 end
 
@@ -2125,18 +2140,19 @@ local function autoBuyEquipment()
         local gCost = priceOf[g.name].cost
         if curHoney < gCost then continue end
 
-        local sh = shops:FindFirstChild(g.shop)
+        local shopName = findShopFor(g.name, g.shop)
+        local sh = shops:FindFirstChild(shopName)
         local floorObj = sh and sh:FindFirstChild("Floor")
         local floorPart = (floorObj and floorObj:IsA("ObjectValue") and floorObj.Value)
             or (sh and sh:FindFirstChild("Terrain"))
             or (sh and sh:FindFirstChildWhichIsA("BasePart", true))
         if floorPart and floorPart:IsA("BasePart") then
-            if visitedShop ~= g.shop then
+            if visitedShop ~= shopName then
                 state.status = "Покупка экипировки: " .. g.name
-                state.reason = string.format("Летим в %s за %s (%s мёда, цена: %s)", g.shop, g.name, formatNumber(gCost),
+                state.reason = string.format("Летим в %s за %s (%s мёда, цена: %s)", shopName, g.name, formatNumber(gCost),
                     priceOf[g.name].src == "game" and "из игры" or "из таблицы")
                 teleportTo(floorPart.CFrame)
-                visitedShop = g.shop
+                visitedShop = shopName
                 task.wait(0.25)
             end
             local okBuy, resBuy = pcall(function()
