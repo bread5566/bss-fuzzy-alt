@@ -465,10 +465,51 @@ local function claimReadyBadges()
     return claimed
 end
 
+-- Bee food that quests may ask for (pattern in task text -> inventory item name)
+local FEED_ITEMS = {
+    { pat = "blueberr",       key = "Blueberry" },
+    { pat = "strawberr",      key = "Strawberry" },
+    { pat = "pineapple",      key = "Pineapple" },
+    { pat = "sunflower seed", key = "SunflowerSeed" },
+    { pat = "sunflowerseed",  key = "SunflowerSeed" },
+    { pat = "bitterberr",     key = "Bitterberry" },
+    { pat = "neonberr",       key = "Neonberry" },
+    { pat = "moon charm",     key = "MoonCharm" },
+    { pat = "mooncharm",      key = "MoonCharm" },
+    { pat = "gingerbread",    key = "GingerbreadBear" },
+    { pat = "treat",          key = "Treat" },
+}
+-- Never spend these automatically, even if a quest mentions them
+local FEED_FORBIDDEN = { "star treat", "startreat", "atomic treat", "royal jelly", "royaljelly" }
+
+local function taskText(t)
+    local parts = {}
+    for k, v in pairs(t) do
+        if type(v) == "string" then
+            table.insert(parts, v)
+        end
+    end
+    return string.lower(table.concat(parts, " "))
+end
+
+-- Returns the item to feed if the quest task is a "feed bees" task
+local function parseFeedTask(t)
+    local txt = taskText(t)
+    if not string.find(txt, "feed", 1, true) then return nil end
+    for _, bad in ipairs(FEED_FORBIDDEN) do
+        if string.find(txt, bad, 1, true) then return nil end
+    end
+    for _, it in ipairs(FEED_ITEMS) do
+        if string.find(txt, it.pat, 1, true) then return it.key end
+    end
+    return "Treat"
+end
+
 local function scanActiveQuests()
     local activeQuests = {}
     local questTargets = {}
     local mobQuestTargets = {}
+    local feedTargets = {}
     local stats = getClientStats()
     local qmod = getQuestsModule()
 
@@ -500,6 +541,7 @@ local function scanActiveQuests()
                         local done = frac >= 1
                         if not done and t.Type == "Collect Pollen" then
                             table.insert(questTargets, {
+                                key = qname .. "#" .. ti,
                                 npc = npc,
                                 questName = qname,
                                 zone = t.Zone,
@@ -519,6 +561,21 @@ local function scanActiveQuests()
                                 current = curVal,
                             })
                             table.insert(summaryParts, string.format("%s %d/%d", t.MonsterType, curVal, t.Amount or 0))
+                        elseif not done then
+                            local feedItem = parseFeedTask(t)
+                            if feedItem then
+                                local amount = tonumber(t.Amount) or 1
+                                table.insert(feedTargets, {
+                                    key = qname .. "#" .. ti,
+                                    npc = npc,
+                                    questName = qname,
+                                    item = feedItem,
+                                    amount = amount,
+                                    current = curVal,
+                                    remaining = math.max(1, amount - curVal),
+                                })
+                                table.insert(summaryParts, string.format("Feed %s %d/%d", feedItem, curVal, amount))
+                            end
                         end
                     end
                 end
@@ -538,7 +595,7 @@ local function scanActiveQuests()
                 end
             end
         end
-        return activeQuests, questTargets, mobQuestTargets
+        return activeQuests, questTargets, mobQuestTargets, feedTargets
     end
 
     -- Fallback: чтение из GUI, если модули еще не прогрузились
@@ -557,7 +614,7 @@ local function scanActiveQuests()
             end
         end
     end
-    return activeQuests, questTargets, mobQuestTargets
+    return activeQuests, questTargets, mobQuestTargets, feedTargets
 end
 
 local function determinePhaseAndNextGoal(a)
@@ -606,7 +663,7 @@ local function assessAccount()
     local honey, pollen, capacity = readStats()
     local hive, beeCount, maxSlots, giftedCount, fuzzyCount = scanHive()
     local tool, bag, mask = scanEquipment()
-    local activeQuests, questTargets, mobQuestTargets = scanActiveQuests()
+    local activeQuests, questTargets, mobQuestTargets, feedTargets = scanActiveQuests()
 
     local a = state.assessment
     a.honey = honey
@@ -623,6 +680,7 @@ local function assessAccount()
     a.activeQuests = activeQuests
     a.questTargets = questTargets
     a.mobQuestTargets = mobQuestTargets
+    a.feedTargets = feedTargets
     a.questSummary = #activeQuests > 0
         and string.format("%d активн. (%s)", #activeQuests, activeQuests[1])
         or "Нет активных квестов"
@@ -730,6 +788,17 @@ local BEST_FIELDS_BY_COLOR = {
     Blue  = { "Pine Tree Forest", "Stump Field", "Bamboo Field", "Blue Flower Field" },
 }
 
+-- Priority multipliers for quest choice: a higher value lets a harder quest still win.
+-- Black Bear first, then the other main bears, then everyone else (1.0)
+local NPC_PRIORITY_MULT = {
+    ["Black Bear"]   = 2.5,
+    ["Mother Bear"]  = 1.8,
+    ["Panda Bear"]   = 1.8,
+    ["Science Bear"] = 1.8,
+    ["Brown Bear"]   = 1.6,
+    ["Polar Bear"]   = 1.6,
+}
+
 local NPC_QUEST_WEIGHT = {
     ["Black Bear"]   = 100, -- доп. мёд за квесты + яйца (Silver/Gold/Diamond/Mythic)
     ["Science Bear"] = 85,
@@ -742,17 +811,65 @@ local NPC_QUEST_WEIGHT = {
     ["Brown Bear"]   = 40,
 }
 
--- Mobs that cannot be dodged reliably on a weak account: leave the field instead
-local DEADLY_MOBS = { "werewolf", "king beetle", "tunnel bear", "coconut crab", "stump snail" }
+-- Mobs that cannot be dodged reliably: leave the field instead.
+-- untilBees = bee count from which the mob is fought normally (math.huge = always avoid)
+local DEADLY_MOBS = {
+    { pat = "werewolf",     untilBees = math.huge },
+    { pat = "king beetle",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
+    { pat = "tunnel bear",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
+    { pat = "coconut crab", untilBees = 45 },
+    { pat = "stump snail",  untilBees = 45 },
+}
 local fieldAvoidUntil = {}
 
 local function isDeadlyMob(mobName)
-    if state.assessment.beeCount >= CONFIG.AvoidDeadlyMobsUntilBees then return false end
     local low = string.lower(tostring(mobName or ""))
-    for _, n in ipairs(DEADLY_MOBS) do
-        if string.find(low, n, 1, true) then return true end
+    local bees = state.assessment.beeCount
+    for _, d in ipairs(DEADLY_MOBS) do
+        if bees < d.untilBees and string.find(low, d.pat, 1, true) then return true end
     end
     return false
+end
+
+-- Mob model name plus any type hints (Humanoid.DisplayName, MonsterType value)
+local function getMobTypeName(m)
+    local parts = { m.Name }
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    if hum then table.insert(parts, hum.DisplayName) end
+    local mt = m:FindFirstChild("MonsterType")
+    if mt and mt:IsA("ValueBase") then table.insert(parts, tostring(mt.Value)) end
+    return table.concat(parts, " ")
+end
+
+-- Live scan of workspace.Monsters: returns the closest alive deadly mob within radius of pos
+local function findDeadlyMobNear(pos, radius)
+    local monsters = workspace:FindFirstChild("Monsters")
+    if not monsters then return nil end
+    local best, bestDist, bestName = nil, radius, nil
+    for _, m in ipairs(monsters:GetChildren()) do
+        local name = getMobTypeName(m)
+        if isDeadlyMob(name) then
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            if not (hum and hum.Health <= 0) then
+                local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
+                if root then
+                    local d = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(pos.X, 0, pos.Z)).Magnitude
+                    if d < bestDist then
+                        best, bestDist, bestName = m, d, m.Name
+                    end
+                end
+            end
+        end
+    end
+    return best, bestDist, bestName
+end
+
+-- True if a deadly mob is alive on or next to the field
+local function isFieldThreatened(fieldName)
+    local fp = getFieldPart(fieldName)
+    if not fp then return false end
+    local r = math.max(fp.Size.X, fp.Size.Z) * 0.5 + 60
+    return findDeadlyMobNear(fp.Position, r) ~= nil
 end
 
 local function isFieldAvoided(fieldName)
@@ -762,7 +879,8 @@ end
 
 local function isFieldUnlocked(fieldName, bees)
     local f = FIELD_BY_BEES[fieldName]
-    return f and bees >= f.bees and getFieldPart(fieldName) ~= nil and not isFieldAvoided(fieldName)
+    return f and bees >= f.bees and getFieldPart(fieldName) ~= nil
+        and not isFieldAvoided(fieldName) and not isFieldThreatened(fieldName)
 end
 
 local function isStumpSnailAlive()
@@ -793,52 +911,81 @@ local function isStumpSnailAlive()
     return true
 end
 
+local questProgressSeen = {}
+local questStallUntil = {}
+local lockedQuestKey = nil
+
 local function chooseBestField()
     local bees = state.assessment.beeCount
     local targets = state.assessment.questTargets or {}
 
-    -- 1. Приоритет активным квестам на сбор пыльцы (с учетом доп. мёда Black Bear и т.д.)
-    local bestField, bestReason, bestScore = nil, nil, -1
+    -- 1. Квесты на пыльцу: сначала самые лёгкие (меньше всего осталось собрать),
+    --    но основные медведи (особенно Black Bear) получают множитель приоритета.
+    --    Квест без прогресса 3 минуты откладывается на 5 минут, чтобы не зацикливаться.
+    local now = os.clock()
+    local cap = math.max(tonumber(state.assessment.capacity) or 0, 200)
+    local bestField, bestReason, bestCost, bestKey = nil, nil, math.huge, nil
+    local lockedCost, lockedField, lockedReason = nil, nil, nil
     for _, qt in ipairs(targets) do
-        if not qt.canComplete then
-            local candField = nil
-            local descTag = nil
-            if qt.zone and isFieldUnlocked(qt.zone, bees) then
-                candField = qt.zone
-                descTag = qt.zone
-            elseif qt.color and BEST_FIELDS_BY_COLOR[qt.color] then
-                for _, fname in ipairs(BEST_FIELDS_BY_COLOR[qt.color]) do
-                    if isFieldUnlocked(fname, bees) and not (fname == "Stump Field" and isStumpSnailAlive()) then
-                        candField = fname
-                        descTag = qt.color .. " Pollen -> " .. fname
-                        break
+        if not qt.canComplete and qt.key then
+            local seen = questProgressSeen[qt.key]
+            if not seen or (qt.current or 0) > seen.value then
+                questProgressSeen[qt.key] = { value = qt.current or 0, since = now }
+            elseif qt.key == lockedQuestKey and now - seen.since > 180 then
+                questStallUntil[qt.key] = now + 300
+                questProgressSeen[qt.key] = nil
+                lockedQuestKey = nil
+            end
+
+            local stalled = questStallUntil[qt.key] and now < questStallUntil[qt.key]
+            local candField, descTag = nil, nil
+            if not stalled then
+                if qt.zone and isFieldUnlocked(qt.zone, bees) then
+                    candField = qt.zone
+                    descTag = qt.zone
+                elseif qt.color and BEST_FIELDS_BY_COLOR[qt.color] then
+                    for _, fname in ipairs(BEST_FIELDS_BY_COLOR[qt.color]) do
+                        if isFieldUnlocked(fname, bees) and not (fname == "Stump Field" and isStumpSnailAlive()) then
+                            candField = fname
+                            descTag = qt.color .. " Pollen -> " .. fname
+                            break
+                        end
                     end
                 end
             end
 
             if candField then
-                local score = NPC_QUEST_WEIGHT[qt.npc] or 50
+                local remaining = math.max(0, (qt.amount or 0) - (qt.current or 0))
+                -- Difficulty = how many full bags are still needed (+0.5 for the trip)
+                local fills = remaining / cap + 0.5
+                local mult = NPC_PRIORITY_MULT[qt.npc] or 1.0
                 if (qt.honeyReward or 0) > 0 then
-                    score += 20
+                    mult += 0.2
                 end
-                if qt.zone then
-                    score += 10
+                local cost = fills / mult
+                local honeyNote = (qt.honeyReward and qt.honeyReward > 0)
+                    and (" (+" .. formatNumber(qt.honeyReward) .. " мёда)")
+                    or ""
+                local reason = string.format("Квест %s: %s [%s] осталось %s%s",
+                    qt.npc, qt.questName, descTag, formatNumber(remaining), honeyNote)
+                if qt.key == lockedQuestKey then
+                    lockedCost, lockedField, lockedReason = cost, candField, reason
                 end
-                if score > bestScore then
-                    bestScore = score
-                    bestField = candField
-                    local honeyNote = (qt.honeyReward and qt.honeyReward > 0)
-                        and (" (+" .. formatNumber(qt.honeyReward) .. " мёда)")
-                        or ""
-                    bestReason = string.format("Квест %s: %s [%s]%s",
-                        qt.npc, qt.questName, descTag, honeyNote)
+                if cost < bestCost then
+                    bestCost, bestField, bestReason, bestKey = cost, candField, reason, qt.key
                 end
             end
         end
     end
+    -- Keep the current quest unless another one is clearly easier (prevents flipping between fields)
+    if lockedCost and lockedCost <= bestCost * 1.5 then
+        return lockedField, lockedReason
+    end
     if bestField then
+        lockedQuestKey = bestKey
         return bestField, bestReason
     end
+    lockedQuestKey = nil
 
     -- 2. Иначе лучшее открытое поле по стратегии Fuzzy Alt (ранний синий / оптимальный фарм)
     local preferredOrder
@@ -862,12 +1009,17 @@ local function chooseBestField()
 
     for _, fname in ipairs(preferredOrder) do
         for _, f in ipairs(FIELDS) do
-            if f.name == fname and bees >= f.bees and getFieldPart(fname) and not isFieldAvoided(fname) then
+            if f.name == fname and isFieldUnlocked(fname, bees) then
                 return fname, phaseReason
             end
         end
     end
 
+    for _, fname in ipairs({ "Sunflower Field", "Dandelion Field", "Clover Field", "Blue Flower Field", "Mushroom Field" }) do
+        if isFieldUnlocked(fname, bees) then
+            return fname, "Запасное поле (основные заняты опасными мобами)"
+        end
+    end
     return "Sunflower Field", "Запасное стартовое поле"
 end
 
@@ -1278,47 +1430,102 @@ local function interactWithQuestNPCs()
     end
 end
 
-local function hasMotherBearFeedQuest()
-    for _, qText in ipairs(state.assessment.activeQuests) do
-        local low = string.lower(qText)
-        if string.find(low, "mother bear", 1, true)
-            or string.find(low, "treat", 1, true)
-            or string.find(low, "feed", 1, true)
-            or string.find(low, "bond", 1, true)
-            or string.find(low, "level", 1, true)
-        then
-            return true, qText
+-- Inventory lookup that tolerates naming differences ("Sunflower Seed" vs "SunflowerSeed")
+local function findInventoryItem(stats, itemKey)
+    local eggs = stats and type(stats.Eggs) == "table" and stats.Eggs or {}
+    local want = string.lower((string.gsub(itemKey, "%s", "")))
+    for k, v in pairs(eggs) do
+        local norm = string.lower((string.gsub(tostring(k), "%s", "")))
+        if norm == want or norm == want .. "s" then
+            return tostring(k), tonumber(v) or 0
         end
     end
-    return false, nil
+    return itemKey, 0
 end
 
-local function feedTreatsForQuestIfNeeded()
-    local needFeed, qText = hasMotherBearFeedQuest()
-    if not needFeed then return end
-
+local function getAnyBeeCell()
     local hive = state.assessment.hive or findPlayerHive()
-    if not hive then return end
-    local cells = hive:FindFirstChild("Cells")
-    if not cells then return end
-
+    local cells = hive and hive:FindFirstChild("Cells")
+    if not cells then return nil end
     for _, cell in ipairs(cells:GetChildren()) do
         local beeType = cell:FindFirstChild("BeeType")
         local cellType = cell:FindFirstChild("CellType")
         local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
-        if bName ~= "" and bName ~= "Empty" then
-            local col = cell:FindFirstChild("CellX")
-            local row = cell:FindFirstChild("CellY")
-            if col and row then
-                state.status = "Кормление пчелы (Treat)"
-                state.reason = "Кормление печеньем (Treat) из инвентаря — для квеста Mother Bear"
-                -- Только обычные Treat (безопасно, не трогает яйца/фрукты)
-                fireEvent("ConstructHiveCellFromEgg", col.Value, row.Value, "Treat", 5)
-                task.wait(0.25)
-                break
+        local col = cell:FindFirstChild("CellX")
+        local row = cell:FindFirstChild("CellY")
+        if bName ~= "" and bName ~= "Empty" and col and row then
+            return col.Value, row.Value
+        end
+    end
+    return nil
+end
+
+-- Items that can be bought for honey when the quest needs more than we have
+local BUYABLE_FOOD = { Treat = true, Blueberry = true, Strawberry = true, Pineapple = true, SunflowerSeed = true }
+local feedFailUntil = {}
+local lastFeedAt = 0
+
+-- Feeds bees exactly what active quests ask for (Mother Bear etc.), buying cheap food if short
+local function feedBeesForQuests()
+    local targets = state.assessment.feedTargets or {}
+    if #targets == 0 then return false end
+    local col, row = getAnyBeeCell()
+    if not col then return false end
+
+    local events = getEventsFolder()
+    local hatchEvent = events and events:FindFirstChild("ConstructHiveCellFromEgg")
+    local pkgEvent = events and events:FindFirstChild("ItemPackageEvent")
+    if not hatchEvent then return false end
+
+    local fedAny = false
+    for _, ft in ipairs(targets) do
+        if not state.alive then break end
+        local failT = feedFailUntil[ft.key]
+        if not failT or os.clock() >= failT then
+            local stats = getClientStats()
+            local itemName, have = findInventoryItem(stats, ft.item)
+
+            if have < ft.remaining and BUYABLE_FOOD[ft.item] and pkgEvent then
+                local need = ft.remaining - have
+                state.status = "Покупка: " .. ft.item .. " x" .. need
+                state.reason = string.format("Квест %s (%s) просит покормить %s", ft.npc, ft.questName, ft.item)
+                pcall(function()
+                    pkgEvent:InvokeServer("Purchase", { Type = itemName, Category = "Eggs", Amount = need })
+                end)
+                task.wait(0.3)
+                stats = getClientStats()
+                itemName, have = findInventoryItem(stats, ft.item)
+            end
+
+            local amount = math.min(ft.remaining, have)
+            if amount > 0 then
+                state.status = string.format("Кормление: %s x%d", itemName, amount)
+                state.reason = string.format("Квест %s: %s — кормим пчелу %s", ft.npc, ft.questName, itemName)
+                local ok = pcall(function()
+                    if hatchEvent:IsA("RemoteFunction") then
+                        hatchEvent:InvokeServer(col, row, itemName, amount, false)
+                    else
+                        hatchEvent:FireServer(col, row, itemName, amount, false)
+                    end
+                end)
+                task.wait(0.4)
+                local _, haveAfter = findInventoryItem(getClientStats(), ft.item)
+                if ok and haveAfter < have then
+                    fedAny = true
+                else
+                    feedFailUntil[ft.key] = os.clock() + 120
+                end
+            else
+                -- Nothing to feed yet: try again later (food drops from tokens and dispensers)
+                feedFailUntil[ft.key] = os.clock() + 60
             end
         end
     end
+    lastFeedAt = os.clock()
+    if fedAny then
+        assessAccount()
+    end
+    return fedAny
 end
 
 -- Особо важные токены: 1 = безлимитный ТП, 2 = тикеты до 5/мин, 3 = клей/масло/энзимы/глиттер до 3/мин (по всей карте)
@@ -1392,6 +1599,7 @@ local function tryTeleportRareTokens(returnPart, ignoredTokens, now)
     for _, token in ipairs(collectibles:GetChildren()) do
         if token and token.Parent and token:IsA("BasePart") and token.Transparency < 0.3
             and isTokenInUnlockedArea(token.Position, bees)
+            and not findDeadlyMobNear(token.Position, 90)
         then
             local untilTime = ignoredTokens and ignoredTokens[token]
             if not untilTime or now >= untilTime then
@@ -1879,7 +2087,17 @@ local function tryDodgeDangerousMobByTp(r, fieldPart, threats, dangerous, isDang
 end
 
 local function findReadyMobQuestTarget()
-    local mobTargets = state.assessment.mobQuestTargets or {}
+    local mobTargets = {}
+    for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
+        table.insert(mobTargets, mt)
+    end
+    -- Main bears first, then the quest with the fewest kills left
+    table.sort(mobTargets, function(a, b)
+        local ma = NPC_PRIORITY_MULT[a.npc] or 1.0
+        local mb = NPC_PRIORITY_MULT[b.npc] or 1.0
+        if ma ~= mb then return ma > mb end
+        return ((a.amount or 0) - (a.current or 0)) < ((b.amount or 0) - (b.current or 0))
+    end)
     if #mobTargets == 0 then
         activeMobQuestLock = nil
         return nil
@@ -1992,11 +2210,18 @@ end
 
 -- Returns a reason string if the field must be abandoned right now
 local function checkMustLeaveField(fieldName, threats, hum)
-    for _, th in ipairs(threats) do
-        if isDeadlyMob(th.name) then
-            fieldAvoidUntil[fieldName] = os.clock() + CONFIG.FieldAvoidSeconds
-            return string.format("На поле %s — уходим с %s на %d с", th.name, fieldName, CONFIG.FieldAvoidSeconds)
-        end
+    local fp = getFieldPart(fieldName)
+    local _, root, _ = getCharacter()
+    local mob, _, mobName = nil, nil, nil
+    if root then
+        mob, _, mobName = findDeadlyMobNear(root.Position, 80)
+    end
+    if not mob and fp then
+        mob, _, mobName = findDeadlyMobNear(fp.Position, math.max(fp.Size.X, fp.Size.Z) * 0.5 + 60)
+    end
+    if mob then
+        fieldAvoidUntil[fieldName] = os.clock() + CONFIG.FieldAvoidSeconds
+        return string.format("Рядом %s — уходим с %s на %d с", tostring(mobName), fieldName, CONFIG.FieldAvoidSeconds)
     end
     if hum and #threats > 0 and hum.Health > 0 and hum.Health < hum.MaxHealth * CONFIG.RetreatHealthFraction then
         return string.format("Мало HP (%d%%) рядом с %s — отходим лечиться", math.floor(hum.Health / hum.MaxHealth * 100), threats[1].name)
@@ -2172,7 +2397,7 @@ local function farmFieldStep()
             autoBuyEquipment()
             autoBuyAndHatchBees()
             claimDispensersAndClock()
-            feedTreatsForQuestIfNeeded()
+            feedBeesForQuests()
             claimReadyBadges()
             assessAccount()
             -- Если какой-то квест уже готов к сдаче или прошло 90 с — идем к NPC
@@ -2221,6 +2446,10 @@ local function farmFieldStep()
                 end
             end
             assessAccount()
+            -- Feed quests do not need the hive: handle them right away (throttled)
+            if #(state.assessment.feedTargets or {}) > 0 and now - lastFeedAt >= 20 then
+                feedBeesForQuests()
+            end
             local nextBestField = chooseBestField()
             if nextBestField and nextBestField ~= fieldName then
                 break
@@ -2613,6 +2842,9 @@ task.spawn(function()
                     assessAccount()
                 end
                 redeemSafeStarterCodes()
+                if #(state.assessment.feedTargets or {}) > 0 and os.clock() - lastFeedAt >= 20 then
+                    feedBeesForQuests()
+                end
                 if not beesCheckedAtStart then
                     beesCheckedAtStart = true
                     autoBuyEquipment()
