@@ -1,21 +1,18 @@
--- Diagnostic v3: shop price lookup.
--- v2 showed that item data is not stored as plain tables: the item modules
--- (Collectors, Backpacks, Accessories, ItemPackages, ShopTools, Items) are APIs with functions.
--- v3 lists their functions, calls the getter-like ones with a sample item name,
--- and dumps the contents of the shop Items folders in workspace.Shops.
+-- Diagnostic v4: short price table for the gear the bot buys + hive cell layout.
+-- Works without the bot. Prints to the console (F9), copies to the clipboard
+-- and saves to bss_prices_dump.txt when the executor supports it.
 
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local player = Players.LocalPlayer
 
-local MODULES = { "Collectors", "Backpacks", "Accessories", "ItemPackages", "ShopTools", "Items" }
-local SAMPLES = {
-    Collectors = "Magnet",
-    Backpacks = "Canister",
-    Accessories = "Canister",
-    ItemPackages = "Magnet",
-    ShopTools = "Magnet",
-    Items = "Magnet",
+local ITEMS = {
+    "Rake", "Clippers", "Magnet", "Vacuum", "Super-Scooper", "Pulsar", "Electro-Magnet", "Scissors",
+    "Honey Dipper", "Golden Rake", "Spark Staff", "Porcelain Dipper",
+    "Jar", "Backpack", "Canister", "Mega-Jug", "Compressor", "Elite Barrel", "Port-O-Hive",
+    "Porcelain Port-O-Hive", "Belt Bag", "Mondo Belt Bag", "Hiking Boots", "Beekeeper's Boots",
+    "Helmet", "Propeller Hat", "Beekeeper's Mask", "Honey Mask",
 }
-local SHOPS = { "BasicShop", "ProShop", "Mountaintop" }
 
 local out = {}
 local function log(line)
@@ -23,150 +20,135 @@ local function log(line)
     table.insert(out, line)
 end
 
-local function fmtValue(v)
-    if type(v) == "string" then return string.format("%q", v) end
-    return tostring(v)
-end
-
-local function dumpTable(t, indent, depth, seen)
-    seen = seen or {}
-    if seen[t] then log(indent .. "<cycle>") return end
-    seen[t] = true
-    local n = 0
-    for k, v in pairs(t) do
-        n += 1
-        if n > 60 then log(indent .. "...") break end
-        if type(v) == "table" then
-            log(indent .. tostring(k) .. " = {")
-            if depth < 3 then
-                dumpTable(v, indent .. "    ", depth + 1, seen)
-            else
-                log(indent .. "    ...")
-            end
-            log(indent .. "}")
-        else
-            log(indent .. tostring(k) .. " = " .. (type(v) == "function" and "<function>" or fmtValue(v)))
-        end
-    end
-end
-
 local setIdentity = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
 
--- Runs fn with a LocalScript identity and a 2 s timeout
 local function runSafe(fn)
-    local done, ok, a = false, false, nil
+    local done, ok, res = false, false, nil
     task.spawn(function()
         if setIdentity then pcall(setIdentity, 2) end
-        ok, a = pcall(fn)
+        ok, res = pcall(fn)
         done = true
     end)
     local deadline = os.clock() + 2
     while not done and os.clock() < deadline do task.wait() end
-    if not done then return false, "timeout" end
-    return ok, a
+    return done and ok, res
 end
 
-local function isGetterName(k)
-    local low = string.lower(k)
-    return string.find(low, "get", 1, true) or string.find(low, "find", 1, true)
-        or string.find(low, "cost", 1, true) or string.find(low, "price", 1, true)
-        or string.find(low, "info", 1, true) or string.find(low, "data", 1, true)
+local mods = {}
+for _, name in ipairs({ "Accessories", "Collectors" }) do
+    local m = ReplicatedStorage:FindFirstChild(name)
+    local ok, mod = false, nil
+    if m then ok, mod = runSafe(function() return require(m) end) end
+    if ok and type(mod) == "table" then
+        mods[name] = mod
+        local fns = {}
+        for k, v in pairs(mod) do
+            if type(v) == "function" then table.insert(fns, tostring(k)) end
+        end
+        table.sort(fns)
+        log(name .. " functions: " .. table.concat(fns, ", "))
+    else
+        log(name .. ": require failed")
+    end
 end
 
-for _, modName in ipairs(MODULES) do
-    log("")
-    log("========== " .. modName .. " ==========")
-    local m = ReplicatedStorage:FindFirstChild(modName)
-    if not m then
-        log("not found")
-        continue
+local function lookup(itemName)
+    for modName, mod in pairs(mods) do
+        local getter = rawget(mod, "Get")
+        if type(getter) == "function" then
+            local ok, def = runSafe(function() return getter(itemName) end)
+            if not (ok and type(def) == "table") then
+                ok, def = runSafe(function() return getter(mod, itemName) end)
+            end
+            if ok and type(def) == "table" then
+                return def, modName
+            end
+        end
     end
-    local kids = {}
-    for _, c in ipairs(m:GetChildren()) do
-        table.insert(kids, c.Name .. "[" .. c.ClassName .. "]")
-        if #kids >= 25 then table.insert(kids, "...") break end
+    return nil
+end
+
+local function shopFor(itemName)
+    local shops = workspace:FindFirstChild("Shops")
+    if not shops then return "?" end
+    for _, sh in ipairs(shops:GetChildren()) do
+        local items = sh:FindFirstChild("Items")
+        if items and items:FindFirstChild(itemName) then return sh.Name end
     end
-    log("children: " .. table.concat(kids, ", "))
+    return "-"
+end
 
-    local ok, data = runSafe(function() return require(m) end)
-    if not ok then
-        log("require failed: " .. tostring(data))
-        continue
-    end
-    log("type: " .. type(data))
-    if type(data) ~= "table" then continue end
-
-    log("keys:")
-    dumpTable(data, "    ", 2)
-
-    local sample = SAMPLES[modName]
-    for k, v in pairs(data) do
-        if type(k) == "string" and type(v) == "function" and isGetterName(k) then
-            for _, style in ipairs({ "method", "function" }) do
-                local okCall, res = runSafe(function()
-                    if style == "method" then
-                        return v(data, sample)
-                    end
-                    return v(sample)
-                end)
-                if okCall and res ~= nil then
-                    log(string.format("--- %s.%s(%s) [%s] -> %s", modName, k, sample, style, type(res)))
-                    if type(res) == "table" then
-                        dumpTable(res, "    ", 0)
-                    else
-                        log("    " .. fmtValue(res))
-                    end
-                    break
+log("")
+log("--- Prices ---")
+for _, name in ipairs(ITEMS) do
+    local def, src = lookup(name)
+    if def then
+        local ing = {}
+        if type(def.Ingredients) == "table" then
+            for _, pair in ipairs(def.Ingredients) do
+                if type(pair) == "table" then
+                    table.insert(ing, tostring(pair[1] or pair.Type) .. " x" .. tostring(pair[2] or pair.Amount))
                 end
             end
         end
+        log(string.format("%-22s cost=%-12s shop=%-12s [%s] %s", name, tostring(def.Cost), shopFor(name), src,
+            table.concat(ing, ", ")))
+    else
+        log(string.format("%-22s NOT FOUND  shop=%s", name, shopFor(name)))
     end
 end
 
--- Shop item folders: price may be stored on the item models
-for _, shopName in ipairs(SHOPS) do
-    log("")
-    log("========== workspace.Shops." .. shopName .. ".Items ==========")
-    local sh = workspace:FindFirstChild("Shops") and workspace.Shops:FindFirstChild(shopName)
-    local items = sh and sh:FindFirstChild("Items")
-    if not items then
-        log("not found")
-        continue
+-- Hive cells: to see how locked / empty slots are marked
+log("")
+log("--- Hive cells ---")
+local hive
+local honeycombs = workspace:FindFirstChild("Honeycombs")
+if honeycombs then
+    for _, h in ipairs(honeycombs:GetChildren()) do
+        local owner = h:FindFirstChild("Owner")
+        if owner and owner.Value == player then hive = h break end
     end
-    local lines = 0
-    local function rec(inst, indent, depth)
-        for _, c in ipairs(inst:GetChildren()) do
-            lines += 1
-            if lines > 120 then return end
-            local extra = ""
+end
+local cells = hive and hive:FindFirstChild("Cells")
+if cells then
+    log("cells total: " .. #cells:GetChildren())
+    local shown = 0
+    for _, cell in ipairs(cells:GetChildren()) do
+        local parts = {}
+        for _, c in ipairs(cell:GetChildren()) do
             if c:IsA("ValueBase") then
-                extra = " = " .. fmtValue(c.Value)
-            elseif c:IsA("TextLabel") or c:IsA("TextButton") then
-                extra = " text=" .. fmtValue(c.Text)
+                table.insert(parts, c.Name .. "=" .. tostring(c.Value))
             end
-            local attrs = {}
-            for an, av in pairs(c:GetAttributes()) do
-                table.insert(attrs, an .. "=" .. fmtValue(av))
-            end
-            if #attrs > 0 then extra = extra .. " attrs{" .. table.concat(attrs, ", ") .. "}" end
-            log(indent .. c.Name .. " [" .. c.ClassName .. "]" .. extra)
-            if depth < 3 and not c:IsA("BasePart") then
-                rec(c, indent .. "    ", depth + 1)
+        end
+        for an, av in pairs(cell:GetAttributes()) do
+            table.insert(parts, "@" .. an .. "=" .. tostring(av))
+        end
+        log(cell.Name .. ": " .. table.concat(parts, " "))
+        shown += 1
+        if shown >= 60 then break end
+    end
+else
+    log("own hive not found")
+end
+
+-- Basic egg count and hive-slot related stats
+local okS, statMod = runSafe(function() return require(ReplicatedStorage.ClientStatCache) end)
+if okS and statMod then
+    local okG, st = runSafe(function() return statMod:Get() end)
+    if okG and type(st) == "table" then
+        log("")
+        log("Eggs.Basic = " .. tostring(st.Eggs and st.Eggs.Basic) .. ", Eggs.RoyalJelly = " .. tostring(st.Eggs and st.Eggs.RoyalJelly))
+        for k, v in pairs(st) do
+            local low = string.lower(tostring(k))
+            if string.find(low, "slot", 1, true) or string.find(low, "hive", 1, true) then
+                log("stat " .. tostring(k) .. " = " .. (type(v) == "table" and "<table>" or tostring(v)))
             end
         end
     end
-    rec(items, "    ", 0)
 end
 
 log("")
 log("Done")
-
 local text = table.concat(out, "\n")
-if setclipboard then
-    pcall(setclipboard, text)
-    print("[BSS dump] Result copied to clipboard")
-end
-if writefile then
-    pcall(writefile, "bss_prices_dump.txt", text)
-    print("[BSS dump] Saved to bss_prices_dump.txt (executor workspace folder)")
-end
+if setclipboard then pcall(setclipboard, text) print("[BSS dump] Result copied to clipboard") end
+if writefile then pcall(writefile, "bss_prices_dump.txt", text) print("[BSS dump] Saved to bss_prices_dump.txt") end

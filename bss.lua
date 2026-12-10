@@ -1775,6 +1775,42 @@ local function claimDispensersAndClock()
     end
 end
 
+local badHatchCellUntil = {}
+
+local function isCellLocked(cell)
+    for _, c in ipairs(cell:GetChildren()) do
+        if c:IsA("BoolValue") and string.find(string.lower(c.Name), "lock", 1, true) and c.Value then
+            return true
+        end
+    end
+    for an, av in pairs(cell:GetAttributes()) do
+        if string.find(string.lower(an), "lock", 1, true) and av == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function cellBeeName(cell)
+    local beeType = cell:FindFirstChild("BeeType")
+    local cellType = cell:FindFirstChild("CellType")
+    return (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+end
+
+local function getBasicEggCount()
+    local _, n = findInventoryItem(getClientStats(), "Basic")
+    return n
+end
+
+local function invokeHatch(hatchEvent, x, y, item)
+    return pcall(function()
+        if hatchEvent:IsA("RemoteFunction") then
+            return hatchEvent:InvokeServer(x, y, item, 1, false)
+        end
+        hatchEvent:FireServer(x, y, item, 1, false)
+    end)
+end
+
 local function autoBuyAndHatchBees()
     local hive = state.assessment.hive or findPlayerHive()
     if not hive then return end
@@ -1786,55 +1822,88 @@ local function autoBuyAndHatchBees()
     local hatchEvent = events and events:FindFirstChild("ConstructHiveCellFromEgg")
     if not hatchEvent then return end
 
-    local changed = false
+    -- Empty, unlocked cells in row/column order (slots unlock in order, locked ones are skipped)
+    local now = os.clock()
+    local candidates = {}
     for _, cell in ipairs(cells:GetChildren()) do
-        if not state.running or not state.alive then break end
-        local beeType = cell:FindFirstChild("BeeType")
-        local cellType = cell:FindFirstChild("CellType")
-        local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
         local col = cell:FindFirstChild("CellX")
         local row = cell:FindFirstChild("CellY")
-        if col and row then
-            if bName == "" or bName == "Empty" then
-                local stats = getClientStats()
-                local basicCount = (stats and stats.Eggs and tonumber(stats.Eggs.Basic)) or 0
-                if basicCount < 1 and pkgEvent then
-                    state.status = "Покупка Basic Egg..."
-                    state.reason = "Есть пустой слот в улье и мёд — покупаем Basic Egg"
-                    local okBuy, bought = pcall(function()
-                        return pkgEvent:InvokeServer("Purchase", { Type = "Basic", Category = "Eggs", Amount = 1 })
-                    end)
-                    if not (okBuy and bought) then
-                        break
-                    end
-                    task.wait(0.15)
-                end
-
-                state.status = "Вылупление пчелы..."
-                state.reason = string.format("Ставим Basic Egg в слот (%d,%d)", col.Value, row.Value)
-                local okHatch = pcall(function()
-                    return hatchEvent:InvokeServer(col.Value, row.Value, "Basic", 1)
-                end)
-                if okHatch then
-                    changed = true
-                    task.wait(0.25)
-                    stats = getClientStats()
-                    local rj = (stats and stats.Eggs and tonumber(stats.Eggs.RoyalJelly)) or 0
-                    local cellData = stats and stats.Honeycomb and stats.Honeycomb[tostring(col.Value)]
-                        and stats.Honeycomb[tostring(col.Value)][tostring(row.Value)]
-                    local hatchedType = (cellData and cellData.BeeType) or ((beeType and tostring(beeType.Value)) or "")
-                    if rj > 0 and (hatchedType == "Basic" or hatchedType == "") then
-                        state.status = "Royal Jelly -> случайная пчела"
-                        state.reason = "Меняем новую Basic Bee на случайную через Royal Jelly (1 раз)"
-                        pcall(function()
-                            hatchEvent:InvokeServer(col.Value, row.Value, "RoyalJelly", 1)
-                        end)
-                        task.wait(0.2)
-                    end
-                else
-                    break
-                end
+        local name = cellBeeName(cell)
+        if col and row and (name == "" or name == "Empty") and not isCellLocked(cell) then
+            local key = col.Value .. "," .. row.Value
+            local badUntil = badHatchCellUntil[key]
+            if not badUntil or now >= badUntil then
+                table.insert(candidates, { cell = cell, x = col.Value, y = row.Value, key = key })
             end
+        end
+    end
+    if #candidates == 0 then return end
+    table.sort(candidates, function(a, b)
+        if a.y ~= b.y then return a.y < b.y end
+        return a.x < b.x
+    end)
+
+    -- Hatching is done standing at the hive, like a real player
+    local hiveCF = getHiveCFrame(hive)
+    if hiveCF then
+        teleportTo(hiveCF)
+        task.wait(0.3)
+    end
+
+    local changed = false
+    local attempts = 0
+    for _, c in ipairs(candidates) do
+        if not state.running or not state.alive then break end
+        if attempts >= 4 then break end
+
+        local eggs = getBasicEggCount()
+        if eggs < 1 then
+            if not pkgEvent then break end
+            state.status = "Покупка Basic Egg..."
+            state.reason = "Есть пустой слот в улье — покупаем Basic Egg"
+            pcall(function()
+                return pkgEvent:InvokeServer("Purchase", { Type = "Basic", Category = "Eggs", Amount = 1 })
+            end)
+            task.wait(0.4)
+            eggs = getBasicEggCount()
+            if eggs < 1 then
+                state.reason = "Не удалось купить Basic Egg (мало мёда?)"
+                break
+            end
+        end
+
+        attempts += 1
+        state.status = "Вылупление пчелы..."
+        state.reason = string.format("Ставим Basic Egg в слот (%d,%d)", c.x, c.y)
+        invokeHatch(hatchEvent, c.x, c.y, "Basic")
+
+        -- Verify: the egg left the inventory or the cell now has a bee
+        local placed = false
+        local deadline = os.clock() + 2
+        while os.clock() < deadline do
+            task.wait(0.2)
+            local nm = cellBeeName(c.cell)
+            if getBasicEggCount() < eggs or (nm ~= "" and nm ~= "Empty") then
+                placed = true
+                break
+            end
+        end
+
+        if placed then
+            changed = true
+            attempts = 0
+            local _, rj = findInventoryItem(getClientStats(), "RoyalJelly")
+            local hatched = cellBeeName(c.cell)
+            if rj > 0 and (hatched == "Basic" or hatched == "") then
+                state.status = "Royal Jelly -> случайная пчела"
+                state.reason = "Меняем новую Basic Bee на случайную через Royal Jelly (1 раз)"
+                invokeHatch(hatchEvent, c.x, c.y, "RoyalJelly")
+                task.wait(0.4)
+            end
+        else
+            -- This cell refuses eggs (probably locked): skip it for 10 minutes, try the next one
+            badHatchCellUntil[c.key] = os.clock() + 600
+            state.reason = string.format("Слот (%d,%d) не принял яйцо — пробуем следующий", c.x, c.y)
         end
     end
     if changed then
