@@ -91,10 +91,10 @@ local QUEST_NPC_PRIORITY = {
     { name = "Panda Bear",   minBees = 0,  note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
     { name = "Science Bear", minBees = 0,  note = "+5% Convert/квест, Translators #21/#26/#31" },
     { name = "Dapper Bear",  minBees = 10, note = "Diamond Egg #10, Beequip Case, Mythic #15" },
-    { name = "Polar Bear",   minBees = 15, note = "Polar Power нон-стоп (30-50+ стаков)" },
     { name = "Brown Bear",   minBees = 0,  note = "Diamond Egg #75, Mythic #100" },
     { name = "Onett",        minBees = 30, note = "Star Journey #1-5 -> Star Treat" },
     { name = "Spirit Bear",  minBees = 35, note = "Spirit Petals #10/#20/#30" },
+    { name = "Polar Bear",   minBees = 15, note = "Минимальный приоритет" },
 }
 
 --------------------------------------------------------------------------------
@@ -479,8 +479,12 @@ local FEED_ITEMS = {
     { pat = "gingerbread",    key = "GingerbreadBear" },
     { pat = "treat",          key = "Treat" },
 }
+
+local function isRoyalJellyText(txt)
+    return string.find(txt, "royal jelly", 1, true) or string.find(txt, "royaljelly", 1, true)
+end
 -- Never spend these automatically, even if a quest mentions them
-local FEED_FORBIDDEN = { "star treat", "startreat", "atomic treat", "royal jelly", "royaljelly" }
+local FEED_FORBIDDEN = { "star treat", "startreat", "atomic treat" }
 
 local function taskText(t)
     local parts = {}
@@ -495,6 +499,10 @@ end
 -- Returns the item to feed if the quest task is a "feed bees" task
 local function parseFeedTask(t)
     local txt = taskText(t)
+    -- "Use N Royal Jelly" quests do not always say "feed"
+    if isRoyalJellyText(txt) and not string.find(txt, "star", 1, true) then
+        return "RoyalJelly"
+    end
     if not string.find(txt, "feed", 1, true) then return nil end
     for _, bad in ipairs(FEED_FORBIDDEN) do
         if string.find(txt, bad, 1, true) then return nil end
@@ -796,7 +804,7 @@ local NPC_PRIORITY_MULT = {
     ["Panda Bear"]   = 1.8,
     ["Science Bear"] = 1.8,
     ["Brown Bear"]   = 1.6,
-    ["Polar Bear"]   = 1.6,
+    ["Polar Bear"]   = 0.5, -- lowest priority: only when nothing else is close
 }
 
 local NPC_QUEST_WEIGHT = {
@@ -806,7 +814,7 @@ local NPC_QUEST_WEIGHT = {
     ["Panda Bear"]   = 70,
     ["Spirit Bear"]  = 70,
     ["Dapper Bear"]  = 65,
-    ["Polar Bear"]   = 60,
+    ["Polar Bear"]   = 10,
     ["Onett"]        = 55,
     ["Brown Bear"]   = 40,
 }
@@ -1460,6 +1468,37 @@ local function getAnyBeeCell()
     return nil
 end
 
+-- Common bees that are fine to reroll with Royal Jelly (lower index = rerolled first)
+local REROLL_ORDER = {
+    "Basic", "Bomber", "Brave", "Bumble", "Cool", "Hasty", "Looker", "Rad", "Rascal", "Stubborn",
+    "Bubble", "Bucko", "Commander", "Demo", "Exhausted", "Fire", "Frosty", "Honey", "Rage", "Riley", "Shocked",
+}
+local REROLL_RANK = {}
+for i, n in ipairs(REROLL_ORDER) do REROLL_RANK[n] = i end
+
+-- Picks the cheapest non-gifted bee to spend Royal Jelly on; never touches gifted or rare bees
+local function getRoyalJellyCell()
+    local hive = state.assessment.hive or findPlayerHive()
+    local cells = hive and hive:FindFirstChild("Cells")
+    if not cells then return nil end
+    local bestCol, bestRow, bestRank, bestName = nil, nil, math.huge, nil
+    for _, cell in ipairs(cells:GetChildren()) do
+        local beeType = cell:FindFirstChild("BeeType")
+        local cellType = cell:FindFirstChild("CellType")
+        local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+        bName = string.gsub(bName, "%s*Bee$", "")
+        local gifted = cell:FindFirstChild("Gifted")
+        local isGifted = gifted and gifted:IsA("BoolValue") and gifted.Value
+        local col = cell:FindFirstChild("CellX")
+        local row = cell:FindFirstChild("CellY")
+        local rank = REROLL_RANK[bName]
+        if rank and not isGifted and col and row and rank < bestRank then
+            bestCol, bestRow, bestRank, bestName = col.Value, row.Value, rank, bName
+        end
+    end
+    return bestCol, bestRow, bestName
+end
+
 -- Items that can be bought for honey when the quest needs more than we have
 local BUYABLE_FOOD = { Treat = true, Blueberry = true, Strawberry = true, Pineapple = true, SunflowerSeed = true }
 local feedFailUntil = {}
@@ -1498,7 +1537,37 @@ local function feedBeesForQuests()
             end
 
             local amount = math.min(ft.remaining, have)
-            if amount > 0 then
+            if ft.item == "RoyalJelly" then
+                -- One jelly at a time, each on the cheapest non-gifted common bee
+                local used = 0
+                for _ = 1, amount do
+                    if not state.alive then break end
+                    local rc, rr, rName = getRoyalJellyCell()
+                    if not rc then
+                        state.status = "Royal Jelly: нет подходящей пчелы"
+                        state.reason = "Все пчёлы одарённые или редкие — RJ не тратим"
+                        break
+                    end
+                    state.status = string.format("Royal Jelly -> %s (%d,%d)", rName, rc, rr)
+                    state.reason = string.format("Квест %s: %s — используем Royal Jelly", ft.npc, ft.questName)
+                    local _, before = findInventoryItem(getClientStats(), "RoyalJelly")
+                    pcall(function()
+                        hatchEvent:InvokeServer(rc, rr, itemName, 1, false)
+                    end)
+                    task.wait(0.6)
+                    local _, after = findInventoryItem(getClientStats(), "RoyalJelly")
+                    if after < before then
+                        used += 1
+                    else
+                        break
+                    end
+                end
+                if used > 0 then
+                    fedAny = true
+                else
+                    feedFailUntil[ft.key] = os.clock() + (amount > 0 and 120 or 60)
+                end
+            elseif amount > 0 then
                 state.status = string.format("Кормление: %s x%d", itemName, amount)
                 state.reason = string.format("Квест %s: %s — кормим пчелу %s", ft.npc, ft.questName, itemName)
                 local ok = pcall(function()
