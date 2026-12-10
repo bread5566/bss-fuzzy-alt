@@ -919,23 +919,6 @@ local function isStumpSnailAlive()
     return true
 end
 
--- Polar Bear: done only when no other NPC has an unfinished quest
-local function isLowPriorityNpc(npc)
-    return string.find(string.lower(tostring(npc or "")), "polar", 1, true) ~= nil
-end
-
-local function hasOtherNpcQuests()
-    local a = state.assessment
-    for _, list in ipairs({ a.questTargets or {}, a.mobQuestTargets or {}, a.feedTargets or {} }) do
-        for _, t in ipairs(list) do
-            if not t.canComplete and not isLowPriorityNpc(t.npc) then
-                return true
-            end
-        end
-    end
-    return false
-end
-
 local questProgressSeen = {}
 local questStallUntil = {}
 local lockedQuestKey = nil
@@ -951,9 +934,8 @@ local function chooseBestField()
     local cap = math.max(tonumber(state.assessment.capacity) or 0, 200)
     local bestField, bestReason, bestCost, bestKey = nil, nil, math.huge, nil
     local lockedCost, lockedField, lockedReason = nil, nil, nil
-    local skipLowPriority = hasOtherNpcQuests()
     for _, qt in ipairs(targets) do
-        if not qt.canComplete and qt.key and not (skipLowPriority and isLowPriorityNpc(qt.npc)) then
+        if not qt.canComplete and qt.key then
             local seen = questProgressSeen[qt.key]
             if not seen or (qt.current or 0) > seen.value then
                 questProgressSeen[qt.key] = { value = qt.current or 0, since = now }
@@ -1430,27 +1412,9 @@ local function interactWithQuestNPCs()
     end
 
     local okAll, allQuests = pcall(function() return qmod:GetAllQuests() end)
-
-    -- Polar Bear quests are taken only when no other NPC has an active quest
-    local function otherNpcActive()
-        local st = getClientStats() or stats
-        for _, aq in ipairs((st.Quests and st.Quests.Active) or {}) do
-            local okD, qd = pcall(function() return qmod:Get(aq.Name) end)
-            if okD and qd and qd.NPC and not isLowPriorityNpc(qd.NPC) then
-                return true
-            end
-        end
-        return false
-    end
-
     for _, npcInfo in ipairs(QUEST_NPC_PRIORITY) do
         if not state.running or not state.alive then return end
-        local allowNpc = true
-        if isLowPriorityNpc(npcInfo.name) then
-            task.wait(0.4)
-            allowNpc = not otherNpcActive()
-        end
-        if allowNpc and state.assessment.beeCount >= npcInfo.minBees and not activeNpcs[npcInfo.name] then
+        if state.assessment.beeCount >= npcInfo.minBees and not activeNpcs[npcInfo.name] then
             local took = false
             if okAll and type(allQuests) == "table" then
                 for _, q in pairs(allQuests) do
@@ -2193,11 +2157,8 @@ end
 
 local function findReadyMobQuestTarget()
     local mobTargets = {}
-    local skipLowPriority = hasOtherNpcQuests()
     for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
-        if not (skipLowPriority and isLowPriorityNpc(mt.npc)) then
-            table.insert(mobTargets, mt)
-        end
+        table.insert(mobTargets, mt)
     end
     -- Main bears first, then the quest with the fewest kills left
     table.sort(mobTargets, function(a, b)
