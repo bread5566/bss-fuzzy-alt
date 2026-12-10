@@ -35,13 +35,14 @@ local CONFIG = {
     RetreatHealthFraction = 0.5,  -- teleport to hive when health drops below this while mobs are near
     -- Quests from these NPCs are ignored completely (no farming for them, no new quests taken).
     -- Ready quests are still turned in for the free reward.
-    IgnoredQuestNpcs = { "Brown Bear" },
+    -- Matched by substring, case-insensitive ("planter" matches "Planter Bear")
+    IgnoredQuestNpcs = { "planter" },
 }
 
 local function isIgnoredQuestNpc(npc)
     local low = string.lower(tostring(npc or ""))
     for _, n in ipairs(CONFIG.IgnoredQuestNpcs) do
-        if low == string.lower(n) then return true end
+        if string.find(low, string.lower(n), 1, true) then return true end
     end
     return false
 end
@@ -814,7 +815,7 @@ local NPC_PRIORITY_MULT = {
     ["Mother Bear"]  = 1.8,
     ["Panda Bear"]   = 1.8,
     ["Science Bear"] = 1.8,
-    ["Brown Bear"]   = 1.6,
+    ["Brown Bear"]   = 0.5, -- low priority, same as Polar Bear
     ["Polar Bear"]   = 0.5, -- lowest priority: only when nothing else is close
 }
 
