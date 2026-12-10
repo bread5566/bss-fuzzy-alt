@@ -35,8 +35,8 @@ local CONFIG = {
     RetreatHealthFraction = 0.5,  -- teleport to hive when health drops below this while mobs are near
     -- Quests from these NPCs are ignored completely (no farming for them, no new quests taken).
     -- Ready quests are still turned in for the free reward.
-    -- Matched by substring, case-insensitive ("planter" matches "Planter Bear")
-    IgnoredQuestNpcs = { "planter" },
+    -- Matched by substring, case-insensitive ("dapper" matches "Dapper Bear")
+    IgnoredQuestNpcs = { "dapper" },
 }
 
 local function isIgnoredQuestNpc(npc)
