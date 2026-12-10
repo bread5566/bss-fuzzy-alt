@@ -635,6 +635,8 @@ local function scanActiveQuests()
                         local frac = (type(p) == "table" and tonumber(p[1])) or 0
                         local curVal = (type(p) == "table" and tonumber(p[2])) or 0
                         local done = frac >= 1
+                        -- Brown Bear pool quests store Amount as a function; Progress()[3] holds the real number
+                        local taskAmt = (type(p) == "table" and tonumber(p[3])) or tonumber(t.Amount) or 0
                         if not done and t.Type == "Collect Pollen" then
                             table.insert(questTargets, {
                                 key = qname .. "#" .. ti,
@@ -642,25 +644,25 @@ local function scanActiveQuests()
                                 questName = qname,
                                 zone = t.Zone,
                                 color = t.Color,
-                                amount = tonumber(t.Amount) or 0,
+                                amount = taskAmt,
                                 current = curVal,
                                 honeyReward = honeyReward,
                             })
                             local tag = t.Zone or (t.Color and (t.Color .. " Pollen")) or "Pollen"
-                            table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(t.Amount or 0)))
+                            table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(taskAmt)))
                         elseif not done and t.Type == "Defeat Monsters" and t.MonsterType then
                             table.insert(mobQuestTargets, {
                                 npc = npc,
                                 questName = qname,
                                 monsterType = t.MonsterType,
-                                amount = tonumber(t.Amount) or 0,
+                                amount = taskAmt,
                                 current = curVal,
                             })
-                            table.insert(summaryParts, string.format("%s %d/%d", t.MonsterType, curVal, t.Amount or 0))
+                            table.insert(summaryParts, string.format("%s %d/%d", t.MonsterType, curVal, taskAmt))
                         elseif not done then
                             local feedItem = parseFeedTask(t)
                             if feedItem then
-                                local amount = tonumber(t.Amount) or 1
+                                local amount = math.max(1, taskAmt)
                                 table.insert(feedTargets, {
                                     key = qname .. "#" .. ti,
                                     npc = npc,
@@ -1530,6 +1532,15 @@ local function interactWithQuestNPCs()
     local qmod = getQuestsModule()
     if not stats or not qmod then return end
 
+    -- A pool quest whose requirements no longer hold can never be handed in: Brown Bear's
+    -- "Bamboo Field 2" needs fewer than 15 bees and stays Ongoing forever at 18. It must not stop
+    -- us from asking that NPC for a quest from its other pool ("Brown Bear 2").
+    local function blocksNpc(qdef, qname)
+        if not (qdef and qdef.Repeatable) then return true end
+        local okR, reqOk = pcall(function() return qmod:CheckRequirements(qname, stats) end)
+        return not okR or reqOk ~= false
+    end
+
     local activeNpcs = {}
     local completedAny = false
     for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
@@ -1544,7 +1555,7 @@ local function interactWithQuestNPCs()
             end
             completedAny = true
             task.wait(0.25)
-        elseif npc then
+        elseif npc and blocksNpc(qdef, aq.Name) then
             activeNpcs[npc] = true
         end
     end
@@ -1555,7 +1566,7 @@ local function interactWithQuestNPCs()
         activeNpcs = {}
         for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
             local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
-            if okDef and qdef and qdef.NPC then
+            if okDef and qdef and qdef.NPC and blocksNpc(qdef, aq.Name) then
                 activeNpcs[qdef.NPC] = true
             end
         end
