@@ -429,7 +429,10 @@ end
 -- Quest progress from ClientStatCache goes stale: fed Treats count on the server, but the
 -- client only sees them after a rejoin (confirmed live: cache said 40/250, after rejoin 61/250).
 -- RetrievePlayerStats returns the server's current copy; it is used for everything quest-related.
-local serverStatsCache, serverStatsAt = nil, 0
+-- ClientStatCache:FullReset(serverStats) puts that copy into the client cache, which is what
+-- the game's own quest and inventory UI reads (checked live: cache 70/250 -> 77/250, matching
+-- the server, with no rejoin). maxAge 0 means "an action just happened": fetch and push now.
+local serverStatsCache, serverStatsAt, lastCacheResetAt = nil, 0, 0
 local function getQuestStats(maxAge)
     maxAge = maxAge or 5
     if serverStatsCache and os.clock() - serverStatsAt < maxAge then
@@ -441,10 +444,22 @@ local function getQuestStats(maxAge)
         local ok, st = pcall(function() return remote:InvokeServer() end)
         if ok and type(st) == "table" and type(st.Quests) == "table" then
             serverStatsCache, serverStatsAt = st, os.clock()
+            getClientStats()
+            if cachedStatMod and type(cachedStatMod.FullReset) == "function"
+                and (maxAge == 0 or os.clock() - lastCacheResetAt > 30)
+            then
+                lastCacheResetAt = os.clock()
+                pcall(function() cachedStatMod:FullReset(st) end)
+            end
             return st
         end
     end
     return getClientStats()
+end
+
+-- Call after anything the server changes (feeding, hatching, buying, turning in a quest)
+local function refreshStatsNow()
+    return getQuestStats(0)
 end
 
 -- Quests:CanComplete sometimes throws "require can not be used during the parallel phase"
@@ -881,6 +896,7 @@ local DEADLY_MOBS = {
     { pat = "stump snail",  untilBees = 45 },
 }
 local fieldAvoidUntil = {}
+local avoidLog = {}
 
 local function isDeadlyMob(mobName)
     local low = string.lower(tostring(mobName or ""))
@@ -937,10 +953,14 @@ local function isFieldAvoided(fieldName)
     return t ~= nil and os.clock() < t
 end
 
+-- Name of a deadly mob whose spawner next to this field is ready (defined after getFieldMonsterTimers)
+local deadlySpawnReadyAt
+
 local function isFieldUnlocked(fieldName, bees)
     local f = FIELD_BY_BEES[fieldName]
     return f and bees >= f.bees and getFieldPart(fieldName) ~= nil
         and not isFieldAvoided(fieldName) and not isFieldThreatened(fieldName)
+        and not (deadlySpawnReadyAt and deadlySpawnReadyAt(fieldName))
 end
 
 local function isStumpSnailAlive()
@@ -985,6 +1005,7 @@ local function chooseBestField()
     local now = os.clock()
     local cap = math.max(tonumber(state.assessment.capacity) or 0, 200)
     local bestField, bestReason, bestCost, bestKey = nil, nil, math.huge, nil
+    local blockedQuestNote = nil
     local lockedCost, lockedField, lockedReason = nil, nil, nil
     for _, qt in ipairs(targets) do
         if not qt.canComplete and qt.key and not isIgnoredQuestNpc(qt.npc) then
@@ -1014,6 +1035,10 @@ local function chooseBestField()
                 end
             end
 
+            if not candField and not stalled and qt.zone and deadlySpawnReadyAt(qt.zone) then
+                blockedQuestNote = string.format("Квест %s (%s) ждёт: на %s готов спавн %s",
+                    qt.npc, qt.questName, qt.zone, deadlySpawnReadyAt(qt.zone))
+            end
             if candField then
                 local remaining = math.max(0, (qt.amount or 0) - (qt.current or 0))
                 -- Difficulty = how many full bags are still needed (+0.5 for the trip)
@@ -1067,6 +1092,9 @@ local function chooseBestField()
         phaseReason = "Фаза 1 (старт): безопасный фарм на начальных полях"
     end
 
+    if blockedQuestNote then
+        phaseReason = blockedQuestNote .. " | " .. phaseReason
+    end
     for _, fname in ipairs(preferredOrder) do
         for _, f in ipairs(FIELDS) do
             if f.name == fname and isFieldUnlocked(fname, bees) then
@@ -1100,6 +1128,9 @@ local function getFieldMonsterTimers(fieldPart)
         local zone = sp:FindFirstChild("Zone")
         local onField = (terr and terr:IsA("ObjectValue") and terr.Value == fieldPart)
             or (zone and zone:IsA("ObjectValue") and zone.Value == fieldPart)
+        -- Matched by distance on purpose: WerewolfCave (territory WerewolfPlateau) is 72-76 studs
+        -- from Cactus and Pumpkin, and Werewolf spawned there as soon as the bot stood in Cactus,
+        -- then chased it to Pine Tree Forest (seen live, 18 bees).
         if not onField then
             local spPos = sp:IsA("BasePart") and sp.Position
                 or (sp:FindFirstChild("Attachment") and sp.Attachment:IsA("Attachment") and sp.Attachment.WorldPosition)
@@ -1124,6 +1155,20 @@ local function getFieldMonsterTimers(fieldPart)
     end
 
     return readyCount, minLeft, table.concat(names, ", ")
+end
+
+-- Checked before travelling: standing in the field is enough to spawn the mob
+deadlySpawnReadyAt = function(fieldName)
+    local fp = getFieldPart(fieldName)
+    if not fp then return nil end
+    local _, _, names = getFieldMonsterTimers(fp)
+    for raw in string.gmatch(names or "", "[^,]+") do
+        local name = string.gsub(raw, "^%s+", "")
+        if isDeadlyMob(name) then
+            return name
+        end
+    end
+    return nil
 end
 
 -- Flat distance from point p to segment a-b
@@ -1328,6 +1373,25 @@ local function isTokenValid(token, fieldPart, ignoredTokens, now)
         and rel.Y <= 12
 end
 
+-- True if pos is within `radius` studs (flat) of the spawner of a mob we must avoid,
+-- e.g. the Werewolf cave on the east edge of Cactus and Pumpkin: walking in spawns it.
+local function isNearDeadlySpawner(pos, radius)
+    local spawners = workspace:FindFirstChild("MonsterSpawners")
+    if not spawners then return false end
+    for _, sp in ipairs(spawners:GetChildren()) do
+        local mt = sp:FindFirstChild("MonsterType")
+        local name = (mt and mt:IsA("StringValue") and mt.Value) or sp.Name
+        if isDeadlyMob(name) then
+            local spPos = sp:IsA("BasePart") and sp.Position
+                or (sp:FindFirstChild("Attachment") and sp.Attachment:IsA("Attachment") and sp.Attachment.WorldPosition)
+            if spPos and (Vector3.new(spPos.X, 0, spPos.Z) - Vector3.new(pos.X, 0, pos.Z)).Magnitude < radius then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function findNearestToken(fieldPart, ignoredTokens, threats)
     local collectibles = workspace:FindFirstChild("Collectibles")
     if not collectibles then return nil end
@@ -1343,6 +1407,7 @@ local function findNearestToken(fieldPart, ignoredTokens, threats)
         if isTokenValid(token, fieldPart, ignoredTokens, now)
             and not isNearThreat(token.Position, threats, 18)
             and isPathSafe(rootPos, token.Position, threats, 11)
+            and not isNearDeadlySpawner(token.Position, 30)
         then
             local distFromPlayer = (token.Position - rootPos).Magnitude
             if distFromPlayer < bestDist then
@@ -1657,6 +1722,7 @@ local function feedBeesForQuests()
                         pkgEvent:InvokeServer("Purchase", { Type = itemName, Category = "Eggs", Amount = need })
                     end)
                     task.wait(0.8)
+                    refreshStatsNow()
                     stats = getClientStats()
                     itemName, have = findInventoryItem(stats, ft.item)
                 end
@@ -1925,12 +1991,14 @@ local function getBasicEggCount()
 end
 
 local function invokeHatch(hatchEvent, x, y, item)
-    return pcall(function()
+    local ok, res = pcall(function()
         if hatchEvent:IsA("RemoteFunction") then
             return hatchEvent:InvokeServer(x, y, item, 1, false)
         end
         hatchEvent:FireServer(x, y, item, 1, false)
     end)
+    task.delay(0.5, refreshStatsNow)
+    return ok, res
 end
 
 local function autoBuyAndHatchBees()
@@ -1999,6 +2067,7 @@ local function autoBuyAndHatchBees()
                 return pkgEvent:InvokeServer("Purchase", { Type = "Basic", Category = "Eggs", Amount = 1 })
             end)
             task.wait(0.4)
+            refreshStatsNow()
             eggs = getBasicEggCount()
             if eggs < 1 then
                 state.reason = "Не удалось купить Basic Egg (мало мёда?)"
@@ -2351,6 +2420,7 @@ local function autoBuyEquipment()
             if okBuy and resBuy then
                 boughtAny = true
                 task.wait(0.2)
+                refreshStatsNow()
             else
                 gearSkipUntil[g.name] = os.clock() + 300
             end
@@ -2630,6 +2700,10 @@ local function checkMustLeaveField(fieldName, threats, hum)
     end
     if mob then
         fieldAvoidUntil[fieldName] = os.clock() + CONFIG.FieldAvoidSeconds
+        local mr = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart")
+        table.insert(avoidLog, string.format("%s %s mob@%s me@%s", fieldName, tostring(mobName),
+            mr and string.format("%.0f,%.0f,%.0f", mr.Position.X, mr.Position.Y, mr.Position.Z) or "?",
+            root and string.format("%.0f,%.0f,%.0f", root.Position.X, root.Position.Y, root.Position.Z) or "?"))
         return string.format("Рядом %s — уходим с %s на %d с", tostring(mobName), fieldName, CONFIG.FieldAvoidSeconds)
     end
     if hum and #threats > 0 and hum.Health > 0 and hum.Health < hum.MaxHealth * CONFIG.RetreatHealthFraction then
@@ -2743,7 +2817,13 @@ local function farmFieldStep()
     -- Прерываемся на квестовых мобов, если их спавнеры не на кд
     local mobTarget = findReadyMobQuestTarget()
     if mobTarget then
+        local huntStart = os.clock()
         huntMobQuestStep(mobTarget)
+        -- Time spent hunting is not time spent on the pollen quest: do not let it count as a stall
+        local spent = os.clock() - huntStart
+        for _, seen in pairs(questProgressSeen) do
+            seen.since += spent
+        end
         assessAccount()
         return
     end
@@ -3198,6 +3278,15 @@ end)
 -- ЗАПУСК: ОЦЕНКА + ОСНОВНОЙ ЦИКЛ
 --------------------------------------------------------------------------------
 _G.BSS_FuzzyAlt = {
+    -- Why a field is or is not available, for debugging from the console
+    AvoidLog = function() return table.concat(avoidLog, "\n") end,
+    FieldInfo = function(fieldName)
+        local f = FIELD_BY_BEES[fieldName]
+        return string.format("known=%s needBees=%s bees=%s part=%s avoided=%s threatened=%s",
+            tostring(f ~= nil), tostring(f and f.bees), tostring(state.assessment.beeCount),
+            tostring(getFieldPart(fieldName) ~= nil), tostring(isFieldAvoided(fieldName)),
+            tostring(isFieldThreatened(fieldName)))
+    end,
     State = state,
     Config = CONFIG,
     Assess = assessAccount,
