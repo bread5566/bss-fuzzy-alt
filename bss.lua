@@ -993,6 +993,15 @@ end
 
 local questProgressSeen = {}
 local questStallUntil = {}
+
+-- Time spent away from the quest field (converting at the hive, hunting quest mobs) must not
+-- count towards the 180 s "no progress" stall. Converting a 187K bag took over a minute live,
+-- which stalled the Cactus quest and sent the bot to Pine Tree Forest by the phase fallback.
+local function pauseQuestStallClock(seconds)
+    for _, seen in pairs(questProgressSeen) do
+        seen.since += seconds
+    end
+end
 local lockedQuestKey = nil
 
 local function chooseBestField()
@@ -2665,15 +2674,29 @@ local function findReadyMobQuestTarget()
                     if getFieldPart(targetPart) then
                         fieldName = targetPart
                     end
-                elseif typeof(targetPart) == "Instance" and targetPart:IsA("BasePart") then
-                    if getFieldPart(targetPart.Name) then
+                elseif typeof(targetPart) == "Instance" or sp:IsA("BasePart") then
+                    -- Territory can be a non-field part or a model (Werewolf: WerewolfPlateau);
+                    -- then use the nearest field to it, or to the spawner itself
+                    local refPos = nil
+                    if typeof(targetPart) == "Instance" then
+                        if targetPart:IsA("BasePart") then
+                            refPos = targetPart.Position
+                        elseif targetPart:IsA("Model") then
+                            local okP, pv = pcall(function() return targetPart:GetPivot() end)
+                            refPos = okP and pv.Position or nil
+                        end
+                    end
+                    if not refPos and sp:IsA("BasePart") then
+                        refPos = sp.Position
+                    end
+                    if typeof(targetPart) == "Instance" and getFieldPart(targetPart.Name) then
                         fieldName = targetPart.Name
-                    else
+                    elseif refPos then
                         local bestF, bestD = nil, 120
                         for _, f in ipairs(FIELDS) do
                             local fp = getFieldPart(f.name)
                             if fp then
-                                local d = (fp.Position - targetPart.Position).Magnitude
+                                local d = (fp.Position - refPos).Magnitude
                                 if d < bestD then
                                     bestD = d
                                     bestF = f.name
@@ -2863,10 +2886,7 @@ local function farmFieldStep()
         local huntStart = os.clock()
         huntMobQuestStep(mobTarget)
         -- Time spent hunting is not time spent on the pollen quest: do not let it count as a stall
-        local spent = os.clock() - huntStart
-        for _, seen in pairs(questProgressSeen) do
-            seen.since += spent
-        end
+        pauseQuestStallClock(os.clock() - huntStart)
         assessAccount()
         return
     end
@@ -2927,6 +2947,7 @@ local function farmFieldStep()
         state.assessment.capacity = capacity
 
         if capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold then
+            local convertStart = os.clock()
             convertPollenAtHive()
             autoBuyEquipment()
             autoBuyAndHatchBees()
@@ -2947,6 +2968,7 @@ local function farmFieldStep()
                 interactWithQuestNPCs()
                 assessAccount()
             end
+            pauseQuestStallClock(os.clock() - convertStart)
             break
         end
 
@@ -3330,6 +3352,16 @@ end)
 _G.BSS_FuzzyAlt = {
     -- Why a field is or is not available, for debugging from the console
     AvoidLog = function() return table.concat(avoidLog, "\n") end,
+    QuestDebug = function()
+        local out = { "locked=" .. tostring(lockedQuestKey) }
+        for k, v in pairs(questStallUntil) do
+            table.insert(out, string.format("stall %s %.0fs", k, v - os.clock()))
+        end
+        for k, v in pairs(questProgressSeen) do
+            table.insert(out, string.format("seen %s value=%s age=%.0fs", k, tostring(v.value), os.clock() - v.since))
+        end
+        return table.concat(out, "\n")
+    end,
     FieldInfo = function(fieldName)
         local f = FIELD_BY_BEES[fieldName]
         return string.format("known=%s needBees=%s bees=%s part=%s avoided=%s threatened=%s",
