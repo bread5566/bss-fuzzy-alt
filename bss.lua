@@ -1482,6 +1482,13 @@ local function getAnyBeeCell()
     return nil
 end
 
+-- Cell contents: CellType holds "Empty", "BasicBee", "FireBee", ...
+local function cellBeeName(cell)
+    local beeType = cell:FindFirstChild("BeeType")
+    local cellType = cell:FindFirstChild("CellType")
+    return (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
+end
+
 -- Common bees that are fine to reroll with Royal Jelly (lower index = rerolled first)
 local REROLL_ORDER = {
     "Basic", "Bomber", "Brave", "Bumble", "Cool", "Hasty", "Looker", "Rad", "Rascal", "Stubborn",
@@ -1501,8 +1508,17 @@ local function getRoyalJellyCell()
         local cellType = cell:FindFirstChild("CellType")
         local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
         bName = string.gsub(bName, "%s*Bee$", "")
-        local gifted = cell:FindFirstChild("Gifted")
-        local isGifted = gifted and gifted:IsA("BoolValue") and gifted.Value
+        local isGifted = string.find(string.lower(cellBeeName(cell)), "gift", 1, true) ~= nil
+        for _, ch in ipairs(cell:GetChildren()) do
+            if ch:IsA("BoolValue") and string.find(string.lower(ch.Name), "gift", 1, true) and ch.Value then
+                isGifted = true
+            end
+        end
+        for an, av in pairs(cell:GetAttributes()) do
+            if string.find(string.lower(an), "gift", 1, true) and av == true then
+                isGifted = true
+            end
+        end
         local col = cell:FindFirstChild("CellX")
         local row = cell:FindFirstChild("CellY")
         local rank = REROLL_RANK[bName]
@@ -1791,12 +1807,6 @@ local function isCellLocked(cell)
     return false
 end
 
-local function cellBeeName(cell)
-    local beeType = cell:FindFirstChild("BeeType")
-    local cellType = cell:FindFirstChild("CellType")
-    return (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
-end
-
 local function getBasicEggCount()
     local _, n = findInventoryItem(getClientStats(), "Basic")
     return n
@@ -1894,7 +1904,7 @@ local function autoBuyAndHatchBees()
             attempts = 0
             local _, rj = findInventoryItem(getClientStats(), "RoyalJelly")
             local hatched = cellBeeName(c.cell)
-            if rj > 0 and (hatched == "Basic" or hatched == "") then
+            if rj > 0 and (hatched == "Basic" or hatched == "BasicBee" or hatched == "") then
                 state.status = "Royal Jelly -> случайная пчела"
                 state.reason = "Меняем новую Basic Bee на случайную через Royal Jelly (1 раз)"
                 invokeHatch(hatchEvent, c.x, c.y, "RoyalJelly")
