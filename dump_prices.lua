@@ -1,17 +1,21 @@
--- Diagnostic v2: finds where the game stores shop item prices.
--- Prints to the console (F9) and, if supported, copies the result to the clipboard
--- and saves it to bss_prices_dump.txt in the executor's workspace folder.
---
--- v1 found only sticker definitions, and many modules failed with
--- "Cannot require a non-RobloxScript module from a RobloxScript".
--- v2: requires modules with a normal LocalScript thread identity, matches item names
--- loosely (PorcelainDipper, porcelain_dipper...), scans the Lua heap (getgc) and workspace.Shops.
+-- Diagnostic v3: shop price lookup.
+-- v2 showed that item data is not stored as plain tables: the item modules
+-- (Collectors, Backpacks, Accessories, ItemPackages, ShopTools, Items) are APIs with functions.
+-- v3 lists their functions, calls the getter-like ones with a sample item name,
+-- and dumps the contents of the shop Items folders in workspace.Shops.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local TARGETS = { "Magnet", "Porcelain Dipper", "Port-O-Hive", "Canister", "Beekeeper's Mask", "Super-Scooper" }
-local MAX_DEPTH = 7
-local MAX_HITS = 40
+local MODULES = { "Collectors", "Backpacks", "Accessories", "ItemPackages", "ShopTools", "Items" }
+local SAMPLES = {
+    Collectors = "Magnet",
+    Backpacks = "Canister",
+    Accessories = "Canister",
+    ItemPackages = "Magnet",
+    ShopTools = "Magnet",
+    Items = "Magnet",
+}
+local SHOPS = { "BasicShop", "ProShop", "Mountaintop" }
 
 local out = {}
 local function log(line)
@@ -19,166 +23,143 @@ local function log(line)
     table.insert(out, line)
 end
 
-local function norm(s)
-    return string.lower((string.gsub(tostring(s), "[^%w]", "")))
-end
-
-local targetNorm = {}
-for _, n in ipairs(TARGETS) do targetNorm[norm(n)] = n end
-
 local function fmtValue(v)
     if type(v) == "string" then return string.format("%q", v) end
     return tostring(v)
 end
 
-local function dumpTable(t, indent, depth)
-    depth = depth or 0
+local function dumpTable(t, indent, depth, seen)
+    seen = seen or {}
+    if seen[t] then log(indent .. "<cycle>") return end
+    seen[t] = true
+    local n = 0
     for k, v in pairs(t) do
+        n += 1
+        if n > 60 then log(indent .. "...") break end
         if type(v) == "table" then
             log(indent .. tostring(k) .. " = {")
-            if depth < 2 then
-                dumpTable(v, indent .. "    ", depth + 1)
+            if depth < 3 then
+                dumpTable(v, indent .. "    ", depth + 1, seen)
             else
                 log(indent .. "    ...")
             end
             log(indent .. "}")
-        elseif type(v) ~= "function" then
-            log(indent .. tostring(k) .. " = " .. fmtValue(v))
+        else
+            log(indent .. tostring(k) .. " = " .. (type(v) == "function" and "<function>" or fmtValue(v)))
         end
     end
 end
 
--- Skip cosmetics: stickers/bundles mention tool names but have no prices
-local function isCosmetic(t)
-    return rawget(t, "CosmeticType") ~= nil or rawget(t, "StackBuffs") ~= nil
-end
-
-local hits = 0
-local reported = {}
-local function report(t, label, where)
-    if reported[t] or hits >= MAX_HITS or isCosmetic(t) then return end
-    reported[t] = true
-    hits += 1
-    log("")
-    log("=== FOUND " .. label .. " ===")
-    log("where: " .. where)
-    dumpTable(t, "    ")
-end
-
-local function walk(root, rootName)
-    local seen = {}
-    local function rec(t, path, depth)
-        if depth > MAX_DEPTH or seen[t] then return end
-        seen[t] = true
-        for k, v in pairs(t) do
-            if type(v) == "table" then
-                local childPath = path .. "." .. tostring(k)
-                local nameField = rawget(v, "Name")
-                local hitK = type(k) == "string" and targetNorm[norm(k)]
-                local hitN = type(nameField) == "string" and targetNorm[norm(nameField)]
-                if hitK or hitN then
-                    report(v, hitK or hitN, childPath)
-                end
-                rec(v, childPath, depth + 1)
-            end
-        end
-    end
-    pcall(rec, root, rootName, 0)
-end
-
--- 1. Top-level layout, to see which modules may hold shop data
-log("--- ReplicatedStorage top level ---")
-for _, c in ipairs(ReplicatedStorage:GetChildren()) do
-    log(string.format("%s [%s] children=%d", c.Name, c.ClassName, #c:GetChildren()))
-end
-
--- 2. Require modules with a LocalScript identity (fixes "non-RobloxScript module" errors)
 local setIdentity = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
 
-local function safeRequire(m)
-    local done, ok, data = false, false, nil
+-- Runs fn with a LocalScript identity and a 2 s timeout
+local function runSafe(fn)
+    local done, ok, a = false, false, nil
     task.spawn(function()
         if setIdentity then pcall(setIdentity, 2) end
-        ok, data = pcall(require, m)
+        ok, a = pcall(fn)
         done = true
     end)
     local deadline = os.clock() + 2
     while not done and os.clock() < deadline do task.wait() end
-    if done and ok then return data end
-    return nil
+    if not done then return false, "timeout" end
+    return ok, a
 end
 
-local modules, loaded = {}, 0
-for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-    if d:IsA("ModuleScript") then table.insert(modules, d) end
+local function isGetterName(k)
+    local low = string.lower(k)
+    return string.find(low, "get", 1, true) or string.find(low, "find", 1, true)
+        or string.find(low, "cost", 1, true) or string.find(low, "price", 1, true)
+        or string.find(low, "info", 1, true) or string.find(low, "data", 1, true)
 end
-log("")
-log(string.format("--- Modules: %d, identity switch: %s ---", #modules, setIdentity and "yes" or "no"))
-for _, m in ipairs(modules) do
-    local data = safeRequire(m)
-    if type(data) == "table" then
-        loaded += 1
-        walk(data, m:GetFullName())
-    end
-end
-log(string.format("Modules loaded as tables: %d", loaded))
 
--- 3. Heap scan: finds item tables even inside modules we could not require
-if getgc then
+for _, modName in ipairs(MODULES) do
     log("")
-    log("--- getgc heap scan ---")
-    local ok, objs = pcall(getgc, true)
-    if ok and type(objs) == "table" then
-        local scanned = 0
-        for _, t in ipairs(objs) do
-            if type(t) == "table" then
-                scanned += 1
-                local nameField = rawget(t, "Name")
-                if type(nameField) == "string" and targetNorm[norm(nameField)] then
-                    report(t, targetNorm[norm(nameField)], "getgc table")
-                end
-                for _, key in ipairs(TARGETS) do
-                    local v = rawget(t, key)
-                    if type(v) == "table" then
-                        report(v, key, "getgc table key")
+    log("========== " .. modName .. " ==========")
+    local m = ReplicatedStorage:FindFirstChild(modName)
+    if not m then
+        log("not found")
+        continue
+    end
+    local kids = {}
+    for _, c in ipairs(m:GetChildren()) do
+        table.insert(kids, c.Name .. "[" .. c.ClassName .. "]")
+        if #kids >= 25 then table.insert(kids, "...") break end
+    end
+    log("children: " .. table.concat(kids, ", "))
+
+    local ok, data = runSafe(function() return require(m) end)
+    if not ok then
+        log("require failed: " .. tostring(data))
+        continue
+    end
+    log("type: " .. type(data))
+    if type(data) ~= "table" then continue end
+
+    log("keys:")
+    dumpTable(data, "    ", 2)
+
+    local sample = SAMPLES[modName]
+    for k, v in pairs(data) do
+        if type(k) == "string" and type(v) == "function" and isGetterName(k) then
+            for _, style in ipairs({ "method", "function" }) do
+                local okCall, res = runSafe(function()
+                    if style == "method" then
+                        return v(data, sample)
                     end
+                    return v(sample)
+                end)
+                if okCall and res ~= nil then
+                    log(string.format("--- %s.%s(%s) [%s] -> %s", modName, k, sample, style, type(res)))
+                    if type(res) == "table" then
+                        dumpTable(res, "    ", 0)
+                    else
+                        log("    " .. fmtValue(res))
+                    end
+                    break
                 end
             end
         end
-        log(string.format("Heap tables scanned: %d", scanned))
-    else
-        log("getgc failed")
     end
-else
-    log("getgc not supported by this executor")
 end
 
--- 4. workspace.Shops: price may be stored in Value objects or shown on BillboardGuis
-log("")
-log("--- workspace.Shops ---")
-local shops = workspace:FindFirstChild("Shops")
-if shops then
-    for _, sh in ipairs(shops:GetChildren()) do
-        local kids = {}
-        for _, c in ipairs(sh:GetChildren()) do
-            table.insert(kids, c.Name .. "[" .. c.ClassName .. "]")
-            if #kids >= 15 then break end
-        end
-        log(sh.Name .. ": " .. table.concat(kids, ", "))
+-- Shop item folders: price may be stored on the item models
+for _, shopName in ipairs(SHOPS) do
+    log("")
+    log("========== workspace.Shops." .. shopName .. ".Items ==========")
+    local sh = workspace:FindFirstChild("Shops") and workspace.Shops:FindFirstChild(shopName)
+    local items = sh and sh:FindFirstChild("Items")
+    if not items then
+        log("not found")
+        continue
     end
-    for _, d in ipairs(shops:GetDescendants()) do
-        if d:IsA("ValueBase") and string.find(string.lower(d.Name), "cost", 1, true)
-            or d:IsA("ValueBase") and string.find(string.lower(d.Name), "price", 1, true)
-        then
-            log(string.format("value: %s = %s", d:GetFullName(), tostring(d.Value)))
+    local lines = 0
+    local function rec(inst, indent, depth)
+        for _, c in ipairs(inst:GetChildren()) do
+            lines += 1
+            if lines > 120 then return end
+            local extra = ""
+            if c:IsA("ValueBase") then
+                extra = " = " .. fmtValue(c.Value)
+            elseif c:IsA("TextLabel") or c:IsA("TextButton") then
+                extra = " text=" .. fmtValue(c.Text)
+            end
+            local attrs = {}
+            for an, av in pairs(c:GetAttributes()) do
+                table.insert(attrs, an .. "=" .. fmtValue(av))
+            end
+            if #attrs > 0 then extra = extra .. " attrs{" .. table.concat(attrs, ", ") .. "}" end
+            log(indent .. c.Name .. " [" .. c.ClassName .. "]" .. extra)
+            if depth < 3 and not c:IsA("BasePart") then
+                rec(c, indent .. "    ", depth + 1)
+            end
         end
     end
-else
-    log("workspace.Shops not found")
+    rec(items, "    ", 0)
 end
 
 log("")
-log(string.format("Done: %d item tables found", hits))
+log("Done")
 
 local text = table.concat(out, "\n")
 if setclipboard then
