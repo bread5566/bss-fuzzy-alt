@@ -1161,7 +1161,17 @@ local function getFieldMonsterTimers(fieldPart)
         -- Matched by distance on purpose: WerewolfCave (territory WerewolfPlateau) is 72-76 studs
         -- from Cactus and Pumpkin, and Werewolf spawned there as soon as the bot stood in Cactus,
         -- then chased it to Pine Tree Forest (seen live, 18 bees).
-        if not onField then
+        -- A spawner whose territory is its own Part (King Beetle lair under Clover, Y 0-26, field at 31.6)
+        -- only spawns when the player is inside that Part: skip it unless the field's standing point is in it.
+        local tv = terr and terr:IsA("ObjectValue") and terr.Value
+        local ownTerritory = tv and tv ~= fieldPart and tv:IsA("BasePart")
+        if not onField and ownTerritory then
+            local p = tv.CFrame:PointToObjectSpace(fieldPart.Position + Vector3.new(0, 4, 0))
+            local h = tv.Size * 0.5
+            if math.abs(p.X) <= h.X and math.abs(p.Y) <= h.Y and math.abs(p.Z) <= h.Z then
+                onField = true
+            end
+        elseif not onField then
             local spPos = sp:IsA("BasePart") and sp.Position
                 or (sp:FindFirstChild("Attachment") and sp.Attachment:IsA("Attachment") and sp.Attachment.WorldPosition)
             if spPos and (spPos - fieldPart.Position).Magnitude <= maxR then
