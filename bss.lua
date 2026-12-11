@@ -3395,29 +3395,106 @@ local sprinklerField = nil
 
 -- Sprinklers stay where they were put, so they are placed once per field change,
 -- spread in a small ring around the field centre like a player would.
--- INFERRED: PlayerActivesCommand {Name = "Sprinkler Builder"} is the game's placement call;
--- not yet observed placing one from this bot.
+-- Each placement is checked: the character must be inside the field when the call goes out,
+-- and a gadget of that type must appear in workspace.Gadgets near it afterwards. Seen live:
+-- a teleport by another script at the same moment put the Saturator on Pepper Patch while the
+-- bot farmed Strawberry, and the bot then believed Strawberry was done.
+-- PlayerActivesCommand {Name = "Sprinkler Builder"} is the game's placement call.
+local sprinklerRetryAt = 0
+
+local function sprinklerNear(name, pos, radius)
+    local gadgets = workspace:FindFirstChild("Gadgets")
+    if not gadgets then return false end
+    for _, g in ipairs(instanceChildren(gadgets)) do
+        if g.Name == name then
+            local part = g:FindFirstChildWhichIsA("BasePart", true)
+            if part and (Vector3.new(part.Position.X, 0, part.Position.Z) - Vector3.new(pos.X, 0, pos.Z)).Magnitude < radius then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- Flat check that a point stands over the field (the character is a few studs above the flowers)
+local function isPointInField(pos, fieldPart)
+    local rel = fieldPart.CFrame:PointToObjectSpace(pos)
+    return math.abs(rel.X) <= fieldPart.Size.X * 0.5
+        and math.abs(rel.Z) <= fieldPart.Size.Z * 0.5
+        and rel.Y >= -3 and rel.Y <= 15
+end
+
 local function placeSprinklers(fieldName, fieldCF)
-    if sprinklerField == fieldName then return end
+    if sprinklerField == fieldName or os.clock() < sprinklerRetryAt then return end
     local stats = getClientStats()
     local eq = stats and tostring(stats.EquippedSprinkler or "")
     local n = SPRINKLER_COUNT[eq]
     local events = getEventsFolder()
     local ev = events and events:FindFirstChild("PlayerActivesCommand")
-    if not n or not ev then return end
-    sprinklerField = fieldName
+    local fieldPart = getFieldPart(fieldName)
+    if not n or not ev or not fieldPart then return end
     state.status = "Спринклеры: " .. fieldName
     state.reason = string.format("Ставим %s (%d шт.)", eq, n)
+    local placed = 0
     for i = 1, n do
         if not state.running or not state.alive then break end
         local ang = (i - 1) / n * math.pi * 2
         local off = (n > 1) and Vector3.new(math.cos(ang) * 10, 0, math.sin(ang) * 10) or Vector3.zero
-        teleportTo(fieldCF + off)
+        local spot = fieldCF + off
+        teleportTo(spot)
         task.wait(0.35)
-        pcall(function() ev:FireServer({ Name = "Sprinkler Builder" }) end)
-        task.wait(1.1)
+        local _, r = getCharacter()
+        if r and isPointInField(r.Position, fieldPart) then
+            pcall(function() ev:FireServer({ Name = "Sprinkler Builder" }) end)
+            task.wait(1.1)
+            if sprinklerNear(eq, spot.Position, 20) then placed += 1 end
+        end
     end
     teleportTo(fieldCF)
+    if placed > 0 then
+        sprinklerField = fieldName
+    else
+        -- Nothing appeared where we stood: try again on this field in 30 s
+        sprinklerRetryAt = os.clock() + 30
+        state.reason = "Спринклер не появился на " .. fieldName .. " — повтор через 30 с"
+    end
+end
+
+-- Precise Bee "sniper" crosshairs: workspace.Particles.Crosshair, a flat 5x5 MeshPart that lives
+-- about 2.7 s and comes in threes, 0.2 s apart (seen live on a 48-bee red hive; Red flip/flop
+-- for the normal bee, Alder for the gifted one). Each of the three has to be walked through in
+-- the order they appeared, and the player then stays on the last one until it fires.
+local crossSeenAt = setmetatable({}, { __mode = "k" })
+local crossVisited = setmetatable({}, { __mode = "k" })
+
+local function liveCrosshairs(fieldPart, threats)
+    local particles = workspace:FindFirstChild("Particles")
+    local list = {}
+    if not particles then return list end
+    local now = os.clock()
+    for _, c in ipairs(instanceChildren(particles)) do
+        if c.Name == "Crosshair" and c:IsA("BasePart") and isPointInField(c.Position + Vector3.new(0, 3, 0), fieldPart)
+            and not isNearThreat(c.Position, threats, 16)
+        then
+            crossSeenAt[c] = crossSeenAt[c] or now
+            table.insert(list, c)
+        end
+    end
+    table.sort(list, function(x, y) return crossSeenAt[x] < crossSeenAt[y] end)
+    return list
+end
+
+-- Next crosshair to walk into, and whether it is the last of the group (stand on it)
+local function pickCrosshair(fieldPart, pos, threats)
+    local list = liveCrosshairs(fieldPart, threats)
+    local lastVisited = nil
+    for _, c in ipairs(list) do
+        if not crossVisited[c] then
+            return c, false
+        end
+        lastVisited = c
+    end
+    return lastVisited, true
 end
 
 local function farmFieldStep()
@@ -3469,6 +3546,7 @@ local function farmFieldStep()
     local lastProgressPos = root.Position
     local lastProgressAt = os.clock()
     local prevMobPositions = {}
+    local crossTarget, crossHold = nil, false
     local lastDt = 0.016
     local readyMobs, _, readyMobNames = getFieldMonsterTimers(fieldPart)
     local arrivedAt = os.clock()
@@ -3636,6 +3714,24 @@ local function farmFieldStep()
             currentToken = nil
             state.status = "ТП за спину: " .. fieldName
             state.reason = string.format("Атака %s — телепорт в безопасную точку за спину", tpFrom.name)
+        elseif (function()
+            crossTarget, crossHold = pickCrosshair(fieldPart, r.Position, threats)
+            return crossTarget ~= nil and not inDanger
+        end)() then
+            currentToken = nil
+            local cp = crossTarget.Position
+            local cd = (Vector3.new(cp.X, 0, cp.Z) - Vector3.new(r.Position.X, 0, r.Position.Z)).Magnitude
+            if cd <= 3 then
+                crossVisited[crossTarget] = true
+            end
+            state.status = "Прицел Precise Bee: " .. fieldName
+            state.reason = crossHold and "Стоим на последнем прицеле до выстрела"
+                or string.format("Проходим через прицел (%.0f st)", cd)
+            if cd > 6 then
+                teleportTo(CFrame.new(cp + Vector3.new(0, 3, 0)))
+            else
+                h:MoveTo(cp)
+            end
         elseif inDanger then
             state.status = "Додж мобов: " .. fieldName
             state.reason = string.format("Моб %s (%.0f st) — уклонение, пока пчёлы бьют",
