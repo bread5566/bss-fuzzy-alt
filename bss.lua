@@ -41,6 +41,14 @@ local CONFIG = {
     -- Ready quests are still turned in for the free reward.
     -- Matched by substring, case-insensitive ("dapper" matches "Dapper Bear")
     IgnoredQuestNpcs = { "dapper" },
+    -- Pollen colour the account is built for: "Red", "Blue" or "White", chosen in the menu and saved
+    -- per account. Picks the farm field when no quest needs one and, in the endgame, whose repeatable
+    -- quests come first (Riley Bee for red, Bucko Bee for blue).
+    HiveColor = "Blue",
+    -- From this many bees the account is endgame: the main bears' story quests are done by then, and
+    -- their repeatable pool quests (Black Bear "Delve Into Dandelions": 200M pollen) are not worth the time.
+    -- Repeatable quests are then taken and farmed only from the colour's quest bee (Riley/Bucko Bee).
+    EndgameBees = 40,
 }
 
 local function isIgnoredQuestNpc(npc)
@@ -111,6 +119,9 @@ local QUEST_NPC_PRIORITY = {
     { name = "Onett",        minBees = 30, note = "Star Journey #1-5 -> Star Treat" },
     { name = "Spirit Bear",  minBees = 35, note = "Spirit Petals #10/#20/#30" },
     { name = "Polar Bear",   minBees = 15, note = "Минимальный приоритет" },
+    -- Pool quests need the bee translated first (flag RileyBeeTranslated / BuckoBeeTranslated)
+    { name = "Riley Bee",    minBees = 25, note = "Red endgame: repeatable red pollen quests" },
+    { name = "Bucko Bee",    minBees = 25, note = "Blue endgame: repeatable blue pollen quests" },
 }
 
 --------------------------------------------------------------------------------
@@ -377,6 +388,45 @@ local function scanHive()
         end
     end
     return hive, beeCount, maxSlots, giftedCount, fuzzyCount
+end
+
+-- Whose repeatable quests an endgame account of that colour works on
+local FOCUS_QUEST_BEE = { Red = "Riley Bee", Blue = "Bucko Bee" }
+local COLOR_NAMES_RU = { Red = "красная", Blue = "синяя", White = "белая" }
+
+-- The colour is saved per account with the executor's writefile, so a restart keeps the choice
+local SETTINGS_FILE = "bss_fuzzy_alt_" .. tostring(player.UserId) .. ".json"
+
+local function loadSettings()
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+    local ok, data = pcall(function()
+        if not isfile(SETTINGS_FILE) then return nil end
+        return game:GetService("HttpService"):JSONDecode(readfile(SETTINGS_FILE))
+    end)
+    if ok and type(data) == "table" and COLOR_NAMES_RU[data.HiveColor] then
+        CONFIG.HiveColor = data.HiveColor
+    end
+end
+
+local function saveSettings()
+    if type(writefile) ~= "function" then return end
+    pcall(function()
+        writefile(SETTINGS_FILE, game:GetService("HttpService"):JSONEncode({ HiveColor = CONFIG.HiveColor }))
+    end)
+end
+
+loadSettings()
+
+local function detectHiveColor()
+    return CONFIG.HiveColor
+end
+
+-- Endgame: repeatable quests from anyone but the colour's quest bee are left alone
+local function isQuestSkipped(qt)
+    if isIgnoredQuestNpc(qt.npc) then return true end
+    local a = state.assessment
+    local focus = a.endgame and a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor]
+    return focus ~= nil and qt.repeatable == true and qt.npc ~= focus
 end
 
 local function scanEquipment()
@@ -660,6 +710,7 @@ local function scanActiveQuests()
                                 amount = taskAmt,
                                 current = curVal,
                                 honeyReward = honeyReward,
+                                repeatable = qdef.Repeatable == true,
                             })
                             local tag = t.Zone or (t.Color and (t.Color .. " Pollen")) or "Pollen"
                             table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(taskAmt)))
@@ -668,6 +719,7 @@ local function scanActiveQuests()
                                 npc = npc,
                                 questName = qname,
                                 monsterType = t.MonsterType,
+                                repeatable = qdef.Repeatable == true,
                                 amount = taskAmt,
                                 current = curVal,
                             })
@@ -732,6 +784,15 @@ local function determinePhaseAndNextGoal(a)
     local bees = a.beeCount
     local phase, nextGoal
 
+    if a.endgame then
+        local focus = a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor]
+        phase = string.format("Эндгейм: %s пыльца", COLOR_NAMES_RU[a.hiveColor] or "?")
+        nextGoal = focus
+            and string.format("Повторяющиеся квесты %s, остальные повторяющиеся пропускаем", focus)
+            or "Белая пыльца: лучшие белые поля и квесты, без повторяющихся"
+        return phase, nextGoal
+    end
+
     if bees < 15 then
         phase = "Фаза 1: Старт (0-15 пчел)"
         if a.tool == "Scooper" or a.tool == "Rake" then
@@ -792,6 +853,8 @@ local function assessAccount()
     a.questTargets = questTargets
     a.mobQuestTargets = mobQuestTargets
     a.feedTargets = feedTargets
+    a.hiveColor = detectHiveColor()
+    a.endgame = beeCount >= CONFIG.EndgameBees
     a.questSummary = #activeQuests > 0
         and string.format("%d активн. (%s)", #activeQuests, activeQuests[1])
         or "Нет активных квестов"
@@ -1040,6 +1103,13 @@ local function pauseQuestStallClock(seconds)
 end
 local lockedQuestKey = nil
 
+-- Best fields per hive colour, best first (only unlocked ones are used)
+local COLOR_FARM_FIELDS = {
+    Red   = { "Pepper Patch", "Rose Field", "Strawberry Field", "Mushroom Field" },
+    Blue  = { "Pine Tree Forest", "Stump Field", "Bamboo Field", "Blue Flower Field" },
+    White = { "Coconut Field", "Pumpkin Patch", "Pineapple Patch", "Spider Field" },
+}
+
 local function chooseBestField()
     local bees = state.assessment.beeCount
     local targets = state.assessment.questTargets or {}
@@ -1053,7 +1123,7 @@ local function chooseBestField()
     local blockedQuestNote = nil
     local lockedCost, lockedField, lockedReason = nil, nil, nil
     for _, qt in ipairs(targets) do
-        if not qt.canComplete and qt.key and not isIgnoredQuestNpc(qt.npc) then
+        if not qt.canComplete and qt.key and not isQuestSkipped(qt) then
             local seen = questProgressSeen[qt.key]
             if not seen or (qt.current or 0) > seen.value then
                 questProgressSeen[qt.key] = { value = qt.current or 0, since = now }
@@ -1089,6 +1159,10 @@ local function chooseBestField()
                 -- Difficulty = how many full bags are still needed (+0.5 for the trip)
                 local fills = remaining / cap + 0.5
                 local mult = NPC_PRIORITY_MULT[qt.npc] or 1.0
+                local a = state.assessment
+                if a.endgame and a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor] == qt.npc then
+                    mult = 3.0
+                end
                 if (qt.honeyReward or 0) > 0 then
                     mult += 0.2
                 end
@@ -1135,6 +1209,12 @@ local function chooseBestField()
     else
         preferredOrder = { "Blue Flower Field", "Clover Field", "Dandelion Field", "Sunflower Field" }
         phaseReason = "Фаза 1 (старт): безопасный фарм на начальных полях"
+    end
+
+    local hc = state.assessment.hiveColor
+    if hc and COLOR_FARM_FIELDS[hc] then
+        preferredOrder = COLOR_FARM_FIELDS[hc]
+        phaseReason = string.format("Пыльца: %s — лучшее открытое поле этого цвета", COLOR_NAMES_RU[hc] or hc)
     end
 
     if blockedQuestNote then
@@ -1613,7 +1693,9 @@ local function interactWithQuestNPCs()
                     end
                 end
             end
-            if not took then
+            local a = state.assessment
+            local focus = a.endgame and a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor]
+            if not took and (not focus or npcInfo.name == focus) then
                 fireEvent("GiveQuestFromPool", npcInfo.name)
             end
         end
@@ -1654,6 +1736,14 @@ local function getItemHoneyCost(itemType, category, stats)
         return tonumber(cost.Amount)
     end
     return nil
+end
+
+-- Badge requirements (Badge Bearer's Guild sprinklers) are checked by the game's own CanPurchase
+local function canPurchaseItem(itemType, category, stats)
+    local mod = getItemPackages()
+    if not mod or type(mod.CanPurchase) ~= "function" then return true end
+    local ok, res = pcall(mod.CanPurchase, { Type = itemType, Category = category, Amount = 1 }, stats)
+    return not ok or res ~= false
 end
 
 local function getBasicEggCost(stats)
@@ -2230,6 +2320,10 @@ local KNOWN_ITEM_TIERS = {
         ["Belt Pocket"] = 1, ["Belt Bag"] = 2, ["Mondo Belt Bag"] = 3,
         ["Honeycomb Belt"] = 4, ["Petal Belt"] = 5,
     },
+    Sprinkler = {
+        ["Basic Sprinkler"] = 1, ["Silver Soakers"] = 2, ["Golden Gushers"] = 3,
+        ["Diamond Drenchers"] = 4, ["The Supreme Saturator"] = 5,
+    },
     Boots = {
         ["Basic Boots"] = 1, ["Hiking Boots"] = 2, ["Beekeeper's Boots"] = 3,
         ["Coconut Clogs"] = 4, ["Gummy Boots"] = 5,
@@ -2259,6 +2353,12 @@ local GEAR_UPGRADES = {
     { name = "Mondo Belt Bag",       cat = "Accessory", group = "Belt",  tier = 3, shop = "Mountaintop", cost = 12400000 },
     { name = "Beekeeper's Boots",    cat = "Accessory", group = "Boots", tier = 3, shop = "Mountaintop", cost = 15000000 },
     { name = "Beekeeper's Mask",     cat = "Accessory", group = "Mask",  tier = 3, shop = "Mountaintop", cost = 20000000 },
+    -- Sprinklers (Badge Bearer's Guild; prices read from ItemPackages, badge requirements by CanPurchase)
+    { name = "Basic Sprinkler",       cat = "Sprinkler", group = "Sprinkler", tier = 1, shop = "BadgeBearersGuild", cost = 1111111 },
+    { name = "Silver Soakers",        cat = "Sprinkler", group = "Sprinkler", tier = 2, shop = "BadgeBearersGuild", cost = 22222222 },
+    { name = "Golden Gushers",        cat = "Sprinkler", group = "Sprinkler", tier = 3, shop = "BadgeBearersGuild", cost = 333333333 },
+    { name = "Diamond Drenchers",     cat = "Sprinkler", group = "Sprinkler", tier = 4, shop = "BadgeBearersGuild", cost = 4444444444 },
+    { name = "The Supreme Saturator", cat = "Sprinkler", group = "Sprinkler", tier = 5, shop = "BadgeBearersGuild", cost = 55555555555 },
 }
 
 local gearSkipUntil = {}
@@ -2340,6 +2440,9 @@ local function lookupGameItem(name)
 end
 
 local function getGearPrice(g)
+    if g.cat == "Sprinkler" then
+        return getItemHoneyCost(g.name, "Sprinkler", getClientStats()) or g.cost, {}, "game"
+    end
     local cached = priceCache[g.name]
     if cached == nil then
         cached = lookupGameItem(g.name) or false
@@ -2434,7 +2537,7 @@ local function autoBuyEquipment()
     if eqTool == "" or eqBag == "" or stats.Honey == nil then return end
 
     local owned = {}
-    for _, tbl in ipairs({ stats.Collectors, stats.Backpacks, stats.Accessories, eqAccTbl }) do
+    for _, tbl in ipairs({ stats.Collectors, stats.Backpacks, stats.Accessories, stats.Sprinklers, eqAccTbl }) do
         if type(tbl) == "table" then
             for k, v in pairs(tbl) do
                 if type(v) == "string" then
@@ -2457,7 +2560,7 @@ local function autoBuyEquipment()
         end
     end
 
-    local curTier = { Tool = 0, Bag = 0, Belt = 0, Boots = 0, Mask = 0 }
+    local curTier = { Tool = 0, Bag = 0, Belt = 0, Boots = 0, Mask = 0, Sprinkler = 0 }
     local bestOwned = {}
     -- Защита от неизвестных/особых вещей: если надетая вещь не в таблице, блокируем покупки/переодевание в этой группе
     if KNOWN_ITEM_TIERS.Tool[eqTool] == nil then
@@ -2477,14 +2580,14 @@ local function autoBuyEquipment()
     end
 
     -- Надеваем лучший уже имеющийся предмет в каждой группе, если сейчас надет хуже
-    local eqSet = { [eqTool] = true, [eqBag] = true }
+    local eqSet = { [eqTool] = true, [eqBag] = true, [tostring(stats.EquippedSprinkler or "")] = true }
     for _, v in pairs(eqAccTbl) do
         if type(v) == "string" then eqSet[v] = true end
     end
     local equippedChanged = false
     for group, bestName in pairs(bestOwned) do
         if curTier[group] < 999 and not eqSet[bestName] then
-            local cat = (group == "Tool") and "Collector" or "Accessory"
+            local cat = (group == "Tool") and "Collector" or (group == "Sprinkler") and "Sprinkler" or "Accessory"
             local okEq, resEq = pcall(function()
                 return pkgEvent:InvokeServer("Equip", { Type = bestName, Category = cat })
             end)
@@ -2534,6 +2637,7 @@ local function autoBuyEquipment()
             and g.tier > (curTier[g.group] or 0)
             and honey >= cost
             and hasIngredients
+            and (g.cat ~= "Sprinkler" or canPurchaseItem(g.name, "Sprinkler", stats))
         then
             local prev = bestPerGroup[g.group]
             if not prev or g.tier > prev.tier then
@@ -2761,7 +2865,7 @@ end
 local function findReadyMobQuestTarget()
     local mobTargets = {}
     for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
-        if not isIgnoredQuestNpc(mt.npc) then
+        if not isQuestSkipped(mt) then
             table.insert(mobTargets, mt)
         end
     end
@@ -3029,6 +3133,40 @@ local function huntMobQuestStep(mobTarget)
     end
 end
 
+-- How many sprinklers each type puts down (Supreme Saturator is a single big one)
+local SPRINKLER_COUNT = {
+    ["Basic Sprinkler"] = 1, ["Silver Soakers"] = 2, ["Golden Gushers"] = 3,
+    ["Diamond Drenchers"] = 4, ["The Supreme Saturator"] = 1,
+}
+local sprinklerField = nil
+
+-- Sprinklers stay where they were put, so they are placed once per field change,
+-- spread in a small ring around the field centre like a player would.
+-- INFERRED: PlayerActivesCommand {Name = "Sprinkler Builder"} is the game's placement call;
+-- not yet observed placing one from this bot.
+local function placeSprinklers(fieldName, fieldCF)
+    if sprinklerField == fieldName then return end
+    local stats = getClientStats()
+    local eq = stats and tostring(stats.EquippedSprinkler or "")
+    local n = SPRINKLER_COUNT[eq]
+    local events = getEventsFolder()
+    local ev = events and events:FindFirstChild("PlayerActivesCommand")
+    if not n or not ev then return end
+    sprinklerField = fieldName
+    state.status = "Спринклеры: " .. fieldName
+    state.reason = string.format("Ставим %s (%d шт.)", eq, n)
+    for i = 1, n do
+        if not state.running or not state.alive then break end
+        local ang = (i - 1) / n * math.pi * 2
+        local off = (n > 1) and Vector3.new(math.cos(ang) * 10, 0, math.sin(ang) * 10) or Vector3.zero
+        teleportTo(fieldCF + off)
+        task.wait(0.35)
+        pcall(function() ev:FireServer({ Name = "Sprinkler Builder" }) end)
+        task.wait(1.1)
+    end
+    teleportTo(fieldCF)
+end
+
 local function farmFieldStep()
     -- Прерываемся на квестовых мобов, если их спавнеры не на кд
     local mobTarget = findReadyMobQuestTarget()
@@ -3067,6 +3205,7 @@ local function farmFieldStep()
         teleportTo(fieldCF)
         task.wait(0.15)
     end
+    placeSprinklers(fieldName, fieldCF)
 
     local patrolAngle = 0
     local lastQuestCheck = os.clock()
@@ -3298,8 +3437,8 @@ screenGui.ResetOnSpawn = false
 screenGui.Parent = pgui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(360, 345)
-frame.Position = UDim2.new(0, 20, 0.5, -172)
+frame.Size = UDim2.fromOffset(360, 410)
+frame.Position = UDim2.new(0, 20, 0.5, -205)
 frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 frame.BorderSizePixel = 0
 frame.Active = true
@@ -3390,6 +3529,35 @@ speedBtn.TextSize = 12
 speedBtn.Parent = frame
 Instance.new("UICorner", speedBtn).CornerRadius = UDim.new(0, 6)
 
+local colorLabel = Instance.new("TextLabel")
+colorLabel.Size = UDim2.new(1, -24, 0, 18)
+colorLabel.Position = UDim2.fromOffset(12, 338)
+colorLabel.BackgroundTransparency = 1
+colorLabel.Text = "Качать аккаунт в пыльцу:"
+colorLabel.TextColor3 = Color3.fromRGB(170, 180, 200)
+colorLabel.Font = Enum.Font.GothamSemibold
+colorLabel.TextSize = 12
+colorLabel.TextXAlignment = Enum.TextXAlignment.Left
+colorLabel.Parent = frame
+
+local COLOR_BUTTONS = {
+    { key = "Red",   text = "Красная", on = Color3.fromRGB(200, 60, 60) },
+    { key = "Blue",  text = "Синяя",   on = Color3.fromRGB(60, 110, 210) },
+    { key = "White", text = "Белая",   on = Color3.fromRGB(200, 200, 210) },
+}
+local colorBtns = {}
+for i, cb in ipairs(COLOR_BUTTONS) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1 / 3, -12, 0, 32)
+    b.Position = UDim2.new((i - 1) / 3, (i == 1) and 12 or 4, 0, 360)
+    b.Text = cb.text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 13
+    b.Parent = frame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    colorBtns[cb.key] = { btn = b, def = cb }
+end
+
 local function refreshGui()
     local a = state.assessment
     infoLabel.Text = string.format(
@@ -3412,6 +3580,13 @@ local function refreshGui()
         toggleBtn.Text = "Развитие: ВЫКЛ (Нажми для старта)"
     end
     speedBtn.Text = "Скорость: " .. CONFIG.FieldWalkSpeed
+    for key, cb in pairs(colorBtns) do
+        local selected = CONFIG.HiveColor == key
+        cb.btn.BackgroundColor3 = selected and cb.def.on or Color3.fromRGB(52, 58, 74)
+        cb.btn.TextColor3 = (selected and key == "White") and Color3.fromRGB(20, 22, 28)
+            or Color3.fromRGB(235, 240, 255)
+        cb.btn.Text = selected and ("✓ " .. cb.def.text) or cb.def.text
+    end
 end
 
 toggleBtn.MouseButton1Click:Connect(function()
@@ -3445,6 +3620,19 @@ speedBtn.MouseButton1Click:Connect(function()
     CONFIG.FieldWalkSpeed = speeds[idx]
     refreshGui()
 end)
+
+for key, cb in pairs(colorBtns) do
+    cb.btn.MouseButton1Click:Connect(function()
+        CONFIG.HiveColor = key
+        saveSettings()
+        lockedQuestKey = nil
+        task.spawn(function()
+            assessAccount()
+            refreshGui()
+        end)
+        refreshGui()
+    end)
+end
 
 closeBtn.MouseButton1Click:Connect(function()
     if _G.BSS_FuzzyAlt and _G.BSS_FuzzyAlt.Destroy then
