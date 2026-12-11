@@ -3020,10 +3020,20 @@ local function autoBuyEquipment()
         curTier.Bag = 999
     end
 
+    -- Demon, Diamond and Gummy Mask share a tier, and pairs() order picked one at random, which
+    -- swapped the main account's Demon Mask for Gummy. The mask of the account's colour wins a tie.
+    local MASK_FOR_COLOR = { Red = "Demon Mask", Blue = "Diamond Mask", White = "Gummy Mask" }
+    local colourMask = MASK_FOR_COLOR[CONFIG.HiveColor]
+    local function effTier(group, itemName, tier)
+        if group == "Mask" and itemName == colourMask then return tier + 0.5 end
+        return tier
+    end
+
     for group, tbl in pairs(KNOWN_ITEM_TIERS) do
         for itemName, tier in pairs(tbl) do
-            if owned[itemName] and tier > (curTier[group] or 0) then
-                curTier[group] = tier
+            local t = effTier(group, itemName, tier)
+            if owned[itemName] and t > (curTier[group] or 0) then
+                curTier[group] = t
                 bestOwned[group] = itemName
             end
         end
@@ -3034,9 +3044,20 @@ local function autoBuyEquipment()
     for _, v in pairs(eqAccTbl) do
         if type(v) == "string" then eqSet[v] = true end
     end
+    -- Something already worn that is as good as the best is left on
+    local wornTier = {}
+    for name in pairs(eqSet) do
+        for group, tbl in pairs(KNOWN_ITEM_TIERS) do
+            local tier = tbl[name]
+            if tier then
+                local t = effTier(group, name, tier)
+                if t > (wornTier[group] or 0) then wornTier[group] = t end
+            end
+        end
+    end
     local equippedChanged = false
     for group, bestName in pairs(bestOwned) do
-        if curTier[group] < 999 and not eqSet[bestName] then
+        if curTier[group] < 999 and not eqSet[bestName] and (wornTier[group] or 0) < curTier[group] then
             local cat = (group == "Tool") and "Collector" or (group == "Sprinkler") and "Sprinkler" or "Accessory"
             local okEq, resEq = pcall(function()
                 return pkgEvent:InvokeServer("Equip", { Type = bestName, Category = cat })
