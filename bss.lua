@@ -1002,11 +1002,18 @@ do
             local r = getRecipe(recipe)
             local unit = (r and tonumber(r.Time)) or 300
             local doneAt
-            if blenderOrder and blenderOrder.recipe == recipe then
+            -- StartTime is on the player's in-game PlayTime clock (seen: StartTime 4039083 next to
+            -- PlaytimeAtLoad 4039197), which is why the blender only runs while you are in game.
+            -- PlayTime now = PlaytimeAtLoad + time() since this client joined.
+            local playLoad, start = tonumber(stats.PlaytimeAtLoad), tonumber(bs.StartTime)
+            local playNow = playLoad and (playLoad + time())
+            if playNow and start and playNow >= start - 5 then
+                doneAt = os.clock() + (start + unit * count - playNow) + 10
+            elseif blenderOrder and blenderOrder.recipe == recipe then
                 doneAt = blenderOrder.doneAt
             else
-                -- Placed by hand: its server StartTime cannot be compared with any client clock,
-                -- so it is only collected once it has surely run its full time since we first saw it
+                -- Fallback without PlaytimeAtLoad: collect once it has surely run its full time
+                -- since we first saw it
                 local key = tostring(bs.StartTime)
                 foreignOrderSeen[key] = foreignOrderSeen[key] or os.clock()
                 doneAt = foreignOrderSeen[key] + unit * count * blenderTimeFactor + 15
