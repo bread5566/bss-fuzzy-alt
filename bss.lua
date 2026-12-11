@@ -2501,8 +2501,13 @@ local function tryTeleportRareTokens(returnPart, ignoredTokens, now)
     return false
 end
 
+-- Claimed by ToyEvent from anywhere: Wealth Clock, and the field boosters too (seen: Blue Field
+-- Booster claimed from 430 studs away, ToyTimes moved to the server time)
 local DISPENSER_TOYS = {
     { name = "Wealth Clock",               noTp = true },
+    { name = "Field Booster",              noTp = true },
+    { name = "Blue Field Booster",         noTp = true },
+    { name = "Red Field Booster",          noTp = true },
     { name = "Treat Dispenser",            noTp = false },
     { name = "Blueberry Dispenser",        noTp = false },
     { name = "Strawberry Dispenser",       noTp = false },
@@ -2516,8 +2521,10 @@ local DISPENSER_TOYS = {
 }
 
 local toySkipUntil = {}
+local lastToyCheck = 0
 
 local function claimDispensersAndClock()
+    lastToyCheck = os.clock()
     local toysFolder = workspace:FindFirstChild("Toys")
     local stats = getClientStats()
     local events = getEventsFolder()
@@ -2531,7 +2538,14 @@ local function claimDispensersAndClock()
     for _, d in ipairs(DISPENSER_TOYS) do
         if not state.running or not state.alive then break end
         if d.direct then
-            pcall(function() toyEvent:FireServer(d.name) end)
+            -- Fired without looking for the toy, but still only once its cooldown is over
+            -- (it runs every 30 s now; Glue's cooldown is 22 h)
+            local toy = toysFolder:FindFirstChild(d.name)
+            local cdObj = toy and toy:FindFirstChild("Cooldown")
+            local cd = (cdObj and tonumber(cdObj.Value)) or 79200
+            if (tonumber(ttimes[d.name]) or 0) + cd <= srvNow then
+                pcall(function() toyEvent:FireServer(d.name) end)
+            end
             continue
         end
         local skip = toySkipUntil[d.name]
@@ -2545,8 +2559,10 @@ local function claimDispensersAndClock()
                     state.status = "Диспенсер (ивент): " .. d.name
                     state.reason = "Автосбор без ТП (" .. d.name .. ")"
                     pcall(function() toyEvent:FireServer(d.name) end)
-                    task.wait(0.15)
-                    local afterStats = getClientStats()
+                    task.wait(0.6)
+                    -- Server stats: the client copy lagged, and a claim that went through was
+                    -- then taken for a refusal and put off for 5 minutes
+                    local afterStats = getQuestStats(0)
                     local afterTime = (afterStats and afterStats.ToyTimes and tonumber(afterStats.ToyTimes[d.name])) or 0
                     if afterTime <= last then
                         toySkipUntil[d.name] = os.clock() + 300
@@ -3931,6 +3947,11 @@ local function farmFieldStep()
         if now - lastQuestCheck >= 5 then
             lastQuestCheck = now
             manageBlender() -- rate-limited to one server check per 20 s
+            -- Dispensers and boosters on their cooldowns while farming, not only after a full
+            -- bag: with instant conversion the bag of a big hive almost never fills
+            if os.clock() - lastToyCheck >= 30 then
+                claimDispensersAndClock()
+            end
             if huntBlooms() then
                 assessAccount()
                 break -- re-enter the field from the top after flying to a bloom
