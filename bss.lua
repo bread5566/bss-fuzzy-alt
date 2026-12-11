@@ -3544,26 +3544,27 @@ local huntBlooms
 do
     -- Red is measured; the blue and white petal colours are INFERRED from blooms seen on blue/white fields
     local PETAL_COLORS = {
-        Red = { ["Bright red"] = true },
+        Red = { ["Bright red"] = true, ["Really red"] = true },
         Blue = { ["Lapis"] = true, ["Cyan"] = true, ["Bright blue"] = true },
         White = { ["Institutional white"] = true },
     }
     local lastHunt = 0
     local badBloom = setmetatable({}, { __mode = "k" })
 
-    local function bloomColor(b)
-        local col = nil
+    -- Petals per colour on one bloom. Blooms can be mixed (seen: Lime green + Cyan + Bright yellow),
+    -- and each Petal part flies out as one petal, so a mixed bloom still gives some of a colour.
+    local function bloomPetals(b)
+        local counts, names = {}, {}
         for _, c in ipairs(instanceChildren(b)) do
             if c.Name == "Petal" and c:IsA("BasePart") then
-                local found = nil
+                local bc = c.BrickColor.Name
+                table.insert(names, bc)
                 for name, set in pairs(PETAL_COLORS) do
-                    if set[c.BrickColor.Name] then found = name end
+                    if set[bc] then counts[name] = (counts[name] or 0) + 1 end
                 end
-                if not found or (col and col ~= found) then return nil end
-                col = found
             end
         end
-        return col
+        return counts, table.concat(names, ",")
     end
 
     local function bloomField(pos)
@@ -3594,13 +3595,14 @@ do
         local best, bestD, bestTask = nil, math.huge, nil
         for _, b in ipairs(instanceChildren(plants)) do
             if b:IsA("Model") and not badBloom[b] then
-                local col = bloomColor(b)
+                local counts = bloomPetals(b)
                 local p = b:GetPivot().Position
-                local field = col and bloomField(p)
+                local field = next(counts) and bloomField(p)
                 if field and isFieldUnlocked(field, state.assessment.beeCount) then
                     for _, pt in ipairs(tasks) do
-                        if pt.color == col and (not pt.field or pt.field == field) then
-                            local d = (p - pos).Magnitude
+                        local n = counts[pt.color] or 0
+                        if n > 0 and (not pt.field or pt.field == field) then
+                            local d = (p - pos).Magnitude - n * 150
                             -- Field-specific tasks first: their blooms are the rare ones
                             if pt.field then d = d - 10000 end
                             if d < bestD then best, bestD, bestTask = b, d, pt end
@@ -3624,6 +3626,8 @@ do
         state.status = "Цветок: " .. tostring(petalTask.field or petalTask.color)
         state.reason = string.format("Квест %s: лепестки %s %d/%d", petalTask.npc, petalTask.color, petalTask.current or 0, petalTask.amount or 0)
 
+        local _, petalNames = bloomPetals(bloom)
+        local before = petalTask.current or 0
         local petals = {}
         local particles = workspace:FindFirstChild("Particles")
         local conn = particles and particles.ChildAdded:Connect(function(c)
@@ -3654,6 +3658,23 @@ do
             task.wait(0.1)
         end
         if conn then conn:Disconnect() end
+        -- Journal for checking which blooms actually count: State.bloomLog
+        state.bloomLog = state.bloomLog or {}
+        local logEntry = { t = os.date("%H:%M:%S"), field = bloomField(core.Position), petals = petalNames,
+            want = petalTask.color, task = petalTask.field or "total", before = before,
+            broken = bloom.Parent == nil, flew = #petals }
+        table.insert(state.bloomLog, logEntry)
+        if #state.bloomLog > 30 then table.remove(state.bloomLog, 1) end
+        task.delay(3, function()
+            local st = getQuestStats(0)
+            local qmod = getQuestsModule()
+            local ok, pr = pcall(function() return qmod and qmod:Progress(petalTask.questName, st) end)
+            if ok and type(pr) == "table" then
+                local parts = {}
+                for _, v in ipairs(pr) do table.insert(parts, tostring(v[2])) end
+                logEntry.after = table.concat(parts, "/")
+            end
+        end)
         task.delay(0.6, refreshStatsNow)
         return true
     end
