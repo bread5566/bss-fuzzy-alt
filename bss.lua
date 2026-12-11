@@ -12,6 +12,29 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
 
 local player = Players.LocalPlayer
 
+-- Heartbeat for cordial-watchdog.sh: one line in bss_heartbeat_<UserId>.txt every 10 s, so the
+-- watchdog can tell a live game from a dropped connection without running code in the client
+-- (frequent external exec calls crashed the client inside the executor).
+if writefile then
+    _G.BSS_HeartbeatGen = (_G.BSS_HeartbeatGen or 0) + 1
+    local gen = _G.BSS_HeartbeatGen -- a reloaded bot starts a new loop; the old one stops
+    task.spawn(function()
+        local file = "bss_heartbeat_" .. tostring(player.UserId) .. ".txt"
+        while _G.BSS_HeartbeatGen == gen do
+            local status = "ingame"
+            pcall(function()
+                local nc = game:GetService("NetworkClient")
+                local code = game:GetService("GuiService"):GetErrorCode()
+                if code ~= Enum.ConnectionError.OK or not nc:FindFirstChildOfClass("ClientReplicator") then
+                    status = "disconnected"
+                end
+            end)
+            pcall(writefile, file, string.format("%d %s\n", os.time(), status))
+            task.wait(10)
+        end
+    end)
+end
+
 -- The game's own loading screen can stay up when the client joins straight from a link and the
 -- bot starts early (seen under Cordial: the game ran at 60 fps behind "Loading..."). Hide it
 -- once the character is in the world.
