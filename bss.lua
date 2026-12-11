@@ -4322,10 +4322,14 @@ _G.BSS_FuzzyAlt = {
 
 -- 1. При заходе оцениваем аккаунт
 task.spawn(function()
-    if not findPlayerHive() then
+    -- Claim a hive even while paused: right after joining the Honeycombs and their Owner values
+    -- may not have replicated yet, so one attempt at load can miss, and a paused bot never retried.
+    for _ = 1, 40 do
+        if findPlayerHive() or not state.alive then break end
         state.status = "Поиск свободного улья..."
         refreshGui()
-        claimFreeHiveIfNeeded()
+        if claimFreeHiveIfNeeded() then break end
+        task.wait(3)
     end
     claimReadyBadges()
     assessAccount()
