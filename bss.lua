@@ -3916,6 +3916,69 @@ do
         return n
     end
 
+    -- Standing still is the safe default: in the first run the player stood the whole minute
+    -- and health dipped once, to 66; a version that chased tokens and stepped away from ants
+    -- walked into them and the Fire Ants' flames and dropped to 8. So a token is fetched only
+    -- when no ant is within 25 studs of the player or of the token, and the step stays inside
+    -- the field, because leaving it ends the challenge.
+    local function antStep(fp, root, hum)
+        local monsters = workspace:FindFirstChild("Monsters")
+        local ants = {}
+        for _, m in ipairs(monsters and instanceChildren(monsters) or {}) do
+            if string.find(m.Name, "Ant", 1, true) and m:IsA("Model") then
+                local ok, pos = pcall(function() return m:GetPivot().Position end)
+                if ok then table.insert(ants, pos) end
+            end
+        end
+        local function clear(p)
+            for _, a in ipairs(ants) do
+                if (Vector3.new(a.X, 0, a.Z) - Vector3.new(p.X, 0, p.Z)).Magnitude < 25 then return false end
+            end
+            return true
+        end
+        local here = root.Position
+        if not clear(here) then hum:MoveTo(here) return end
+        local tokens = workspace:FindFirstChild("Collectibles")
+        local best, bestD = nil, 30
+        for _, t in ipairs(tokens and instanceChildren(tokens) or {}) do
+            if t:IsA("BasePart") and t.Transparency < 0.3 and isPointInField(t.Position, fp) and clear(t.Position) then
+                local dist = (t.Position - here).Magnitude
+                if dist < bestD then best, bestD = t, dist end
+            end
+        end
+        if not best then return end
+        local rel = fp.CFrame:PointToObjectSpace(best.Position)
+        local hx, hz = fp.Size.X / 2 - 4, fp.Size.Z / 2 - 4
+        rel = Vector3.new(math.clamp(rel.X, -hx, hx), 0, math.clamp(rel.Z, -hz, hz))
+        hum:MoveTo(fp.CFrame:PointToWorldSpace(rel))
+    end
+
+    -- The reward window offers the challenge's amulet; the old one is kept. "Keep Old" is
+    -- RewardsPopUp.NoButton, clicked at its screen position (seen: IncomingAmulets emptied,
+    -- old amulet kept).
+    local function keepOldAmulet()
+        local pg = player:FindFirstChild("PlayerGui")
+        if not pg or not VirtualInputManager then return false end
+        local t0 = os.clock()
+        while os.clock() - t0 < 20 do
+            for _, g in ipairs(pg:GetDescendants()) do
+                if typeof(g) == "Instance" and g:IsA("GuiButton") and g.Visible then
+                    local txt = g:IsA("TextButton") and g.Text or ""
+                    local lbl = g:FindFirstChildWhichIsA("TextLabel", true)
+                    if lbl then txt = txt .. " " .. lbl.Text end
+                    if string.find(txt, "Keep Old", 1, true) then
+                        local inset = game:GetService("GuiService"):GetGuiInset()
+                        local p = g.AbsolutePosition + g.AbsoluteSize / 2 + inset
+                        clickAt(p.X, p.Y)
+                        return true
+                    end
+                end
+            end
+            task.wait(1)
+        end
+        return false
+    end
+
     local function antsOnField(fp)
         local monsters = workspace:FindFirstChild("Monsters")
         if not monsters then return 0 end
@@ -3953,10 +4016,15 @@ do
             return true
         end
         local t0, quietSince = os.clock(), nil
+        local lastCheck = 0
         while state.running and state.alive and os.clock() - t0 < MAX_SECONDS do
-            task.wait(2)
-            _, root = getCharacter()
-            if not root or not isPointInField(root.Position, fp) then break end -- died or moved off
+            task.wait(0.3)
+            local _, r, hum = getCharacter()
+            root = r
+            if not root or not hum or not isPointInField(root.Position, fp) then break end -- died or moved off
+            antStep(fp, root, hum)
+            if os.clock() - lastCheck < 2 then continue end
+            lastCheck = os.clock()
             if antsOnField(fp) == 0 then
                 quietSince = quietSince or os.clock()
                 if os.clock() - quietSince > 12 then break end
@@ -3966,6 +4034,9 @@ do
             state.status = "Ant Challenge"
             state.reason = string.format("Стоим на Ant Field, %d с", math.floor(os.clock() - t0))
         end
+        state.status = "Ant Challenge: амулет"
+        state.reason = "Оставляем старый амулет"
+        keepOldAmulet()
         refreshStatsNow()
         return true
     end
