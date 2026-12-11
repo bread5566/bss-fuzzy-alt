@@ -328,13 +328,26 @@ local function readStats()
     return honey, pollen, capacity
 end
 
+-- Children that really are Instances. Under Cordial a hive cell unlocked during the session
+-- (C1,6 after buying slot 26) came back from GetChildren/FindFirstChild as a Color3 value,
+-- and indexing it threw "FindFirstChild is not a valid member of Color3".
+local function instanceChildren(parent)
+    local list = {}
+    for _, ch in ipairs(parent:GetChildren()) do
+        if typeof(ch) == "Instance" then
+            table.insert(list, ch)
+        end
+    end
+    return list
+end
+
 local function scanHive()
     local hive = findPlayerHive()
     local beeCount, maxSlots, giftedCount, fuzzyCount = 0, 0, 0, 0
     if hive then
         local cells = hive:FindFirstChild("Cells")
         if cells then
-            for _, cell in ipairs(cells:GetChildren()) do
+            for _, cell in ipairs(instanceChildren(cells)) do
                 local lockedVal = cell:FindFirstChild("CellLocked")
                 if not (lockedVal and lockedVal.Value) then
                     maxSlots += 1
@@ -1664,7 +1677,7 @@ local function getAnyBeeCell()
     local hive = state.assessment.hive or findPlayerHive()
     local cells = hive and hive:FindFirstChild("Cells")
     if not cells then return nil end
-    for _, cell in ipairs(cells:GetChildren()) do
+    for _, cell in ipairs(instanceChildren(cells)) do
         local beeType = cell:FindFirstChild("BeeType")
         local cellType = cell:FindFirstChild("CellType")
         local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
@@ -1698,7 +1711,7 @@ local function getRoyalJellyCell()
     local cells = hive and hive:FindFirstChild("Cells")
     if not cells then return nil end
     local bestCol, bestRow, bestRank, bestName = nil, nil, math.huge, nil
-    for _, cell in ipairs(cells:GetChildren()) do
+    for _, cell in ipairs(instanceChildren(cells)) do
         local beeType = cell:FindFirstChild("BeeType")
         local cellType = cell:FindFirstChild("CellType")
         local bName = (beeType and tostring(beeType.Value)) or (cellType and tostring(cellType.Value)) or ""
@@ -2066,7 +2079,7 @@ local function autoBuyAndHatchBees()
     -- Empty, unlocked cells in row/column order (slots unlock in order, locked ones are skipped)
     local now = os.clock()
     local candidates = {}
-    for _, cell in ipairs(cells:GetChildren()) do
+    for _, cell in ipairs(instanceChildren(cells)) do
         local col = cell:FindFirstChild("CellX")
         local row = cell:FindFirstChild("CellY")
         local name = cellBeeName(cell)
@@ -2075,6 +2088,34 @@ local function autoBuyAndHatchBees()
             local badUntil = badHatchCellUntil[key]
             if not badUntil or now >= badUntil then
                 table.insert(candidates, { cell = cell, x = col.Value, y = row.Value, key = key })
+            end
+        end
+    end
+
+    -- Cells that did not come back as Instances (see instanceChildren) are found by elimination:
+    -- every grid position without a readable cell is tried by coordinates, if the server says
+    -- there are more unlocked cells than we can see.
+    local known, readableUnlocked, maxX, maxY = {}, 0, 0, 0
+    for _, cell in ipairs(instanceChildren(cells)) do
+        local col = cell:FindFirstChild("CellX")
+        local row = cell:FindFirstChild("CellY")
+        if col and row then
+            known[col.Value .. "," .. row.Value] = true
+            maxX = math.max(maxX, col.Value)
+            maxY = math.max(maxY, row.Value)
+            if not isCellLocked(cell) then readableUnlocked += 1 end
+        end
+    end
+    local srvStats = getQuestStats()
+    local unlockedSrv = srvStats and tonumber(srvStats.UnlockedCells) or 0
+    if unlockedSrv > readableUnlocked then
+        for y = 1, maxY do
+            for x = 1, maxX do
+                local key = x .. "," .. y
+                local badUntil = badHatchCellUntil[key]
+                if not known[key] and (not badUntil or now >= badUntil) then
+                    table.insert(candidates, { cell = nil, x = x, y = y, key = key })
+                end
             end
         end
     end
@@ -2136,7 +2177,7 @@ local function autoBuyAndHatchBees()
         local deadline = os.clock() + 2
         while os.clock() < deadline do
             task.wait(0.2)
-            local nm = cellBeeName(c.cell)
+            local nm = c.cell and cellBeeName(c.cell) or ""
             if getBasicEggCount() < eggs or (nm ~= "" and nm ~= "Empty") then
                 placed = true
                 break
@@ -2147,7 +2188,7 @@ local function autoBuyAndHatchBees()
             changed = true
             attempts = 0
             local _, rj = findInventoryItem(getClientStats(), "RoyalJelly")
-            local hatched = cellBeeName(c.cell)
+            local hatched = c.cell and cellBeeName(c.cell) or ""
             if rj > 0 and (hatched == "Basic" or hatched == "BasicBee" or hatched == "") then
                 state.status = "Royal Jelly -> случайная пчела"
                 state.reason = "Меняем новую Basic Bee на случайную через Royal Jelly (1 раз)"
@@ -2323,6 +2364,62 @@ local function dumpGearPrices()
     end
 end
 
+-- Hive slots (25 free, up to 50): Mountaintop shop, ItemCategory "HiveSlot", 3,000,000 honey for the 26th.
+-- Bought only when every unlocked cell already has a bee; the new cell is then filled by autoBuyAndHatchBees.
+local HIVE_MAX_CELLS = 50
+local hiveSlotSkipUntil = 0
+
+-- Honey price of the next hive slot when the hive is full, else nil (also used as a reserve for gear)
+local function getHiveSlotNeed(stats)
+    stats = stats or getClientStats()
+    local unlocked = stats and tonumber(stats.UnlockedCells)
+    if not unlocked or unlocked >= HIVE_MAX_CELLS then return nil end
+    local _, beeCount = scanHive()
+    if beeCount < unlocked then return nil end
+    return getItemHoneyCost("Hive Slot", "HiveSlot", stats), unlocked
+end
+
+local function autoBuyHiveSlot()
+    if os.clock() < hiveSlotSkipUntil then return end
+    local stats = getQuestStats()
+    local cost, unlocked = getHiveSlotNeed(stats)
+    if not cost then return end
+    local honey = tonumber(stats.Honey) or 0
+    if honey < cost then
+        state.reason = string.format("Улей полон (%d/%d) — копим на слот: %s / %s мёда",
+            unlocked, unlocked, formatNumber(honey), formatNumber(cost))
+        return
+    end
+
+    local events = getEventsFolder()
+    local pkgEvent = events and events:FindFirstChild("ItemPackageEvent")
+    if not pkgEvent then return end
+    local shops = workspace:FindFirstChild("Shops")
+    local sh = shops and shops:FindFirstChild(findShopFor("Hive Slot", "Mountaintop"))
+    local floorObj = sh and sh:FindFirstChild("Floor")
+    local floorPart = (floorObj and floorObj:IsA("ObjectValue") and floorObj.Value)
+        or (sh and sh:FindFirstChildWhichIsA("BasePart", true))
+    if floorPart and floorPart:IsA("BasePart") then
+        state.status = "Покупка слота в улье"
+        state.reason = string.format("Улей полон (%d) — покупаем слот за %s мёда", unlocked, formatNumber(cost))
+        teleportTo(floorPart.CFrame)
+        task.wait(0.3)
+    end
+    pcall(function()
+        return pkgEvent:InvokeServer("Purchase", { Type = "Hive Slot", Category = "HiveSlot", Amount = 1 })
+    end)
+    task.wait(0.5)
+    local after = getQuestStats(0)
+    local nowUnlocked = after and tonumber(after.UnlockedCells) or unlocked
+    if nowUnlocked > unlocked then
+        state.reason = string.format("Куплен слот улья: %d -> %d", unlocked, nowUnlocked)
+        assessAccount()
+    else
+        state.reason = "Не удалось купить слот улья — повтор через 5 мин"
+        hiveSlotSkipUntil = os.clock() + 300
+    end
+end
+
 local function autoBuyEquipment()
     local stats = getClientStats()
     local events = getEventsFolder()
@@ -2404,7 +2501,18 @@ local function autoBuyEquipment()
     end
 
     -- Выбираем только 1 лучший доступный апгрейд в каждой группе строго выше текущего тира
-    local honey = tonumber(stats.Honey) or 0
+    -- A new bee comes before gear: with a full hive keep the next slot's price, with an empty cell
+    -- and no egg keep a Basic Egg's price (10M at 25 bees); gear only spends honey above that.
+    local slotReserve = getHiveSlotNeed(stats) or 0
+    if slotReserve == 0 then
+        local unlocked = tonumber(stats.UnlockedCells) or 0
+        local _, beeCount = scanHive()
+        local _, eggsHave = findInventoryItem(stats, "Basic")
+        if beeCount < unlocked and eggsHave < 1 then
+            slotReserve = getBasicEggCost(stats) or 0
+        end
+    end
+    local honey = (tonumber(stats.Honey) or 0) - slotReserve
     local now = os.clock()
     local bestPerGroup = {}
     local priceOf = {}
@@ -2446,7 +2554,7 @@ local function autoBuyEquipment()
     for _, g in ipairs(toBuy) do
         if not state.running or not state.alive then break end
         local curStats = getClientStats()
-        local curHoney = (curStats and tonumber(curStats.Honey)) or 0
+        local curHoney = ((curStats and tonumber(curStats.Honey)) or 0) - slotReserve
         local gCost = priceOf[g.name].cost
         if curHoney < gCost then continue end
 
@@ -2991,6 +3099,7 @@ local function farmFieldStep()
         if capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold then
             local convertStart = os.clock()
             convertPollenAtHive()
+            autoBuyHiveSlot()
             autoBuyEquipment()
             autoBuyAndHatchBees()
             claimDispensersAndClock()
@@ -3471,6 +3580,7 @@ task.spawn(function()
                 end
                 if not beesCheckedAtStart then
                     beesCheckedAtStart = true
+                    autoBuyHiveSlot()
                     autoBuyEquipment()
                     autoBuyAndHatchBees()
                     claimDispensersAndClock()
