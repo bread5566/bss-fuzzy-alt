@@ -11,6 +11,23 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
     and game:GetService("VirtualInputManager") or nil
 
 local player = Players.LocalPlayer
+
+-- The game's own loading screen can stay up when the client joins straight from a link and the
+-- bot starts early (seen under Cordial: the game ran at 60 fps behind "Loading..."). Hide it
+-- once the character is in the world.
+task.spawn(function()
+    for _ = 1, 120 do
+        local pg = player:FindFirstChild("PlayerGui")
+        local ls = pg and pg:FindFirstChild("LoadingScreenGui")
+        if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+            task.wait(15)
+            ls = pg and pg:FindFirstChild("LoadingScreenGui")
+            if ls and ls:IsA("ScreenGui") and ls.Enabled then ls.Enabled = false end
+            return
+        end
+        task.wait(1)
+    end
+end)
 if not player then
     return "error: LocalPlayer not found"
 end
