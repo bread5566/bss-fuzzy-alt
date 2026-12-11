@@ -3713,6 +3713,182 @@ local function placeSprinklers(fieldName, fieldCF)
     end
 end
 
+-- Planters. Up to three of the account's own planters stand on fields whose items the account
+-- needs (Dark Scythe recipes: strawberries, pineapples, sunflower seeds, blueberries, coconuts),
+-- the best reusable ones first, and are harvested once grown and planted again.
+-- Measured: PlayerActivesCommand {Name = "<X> Planter"} places one where the server sees the
+-- character, so the bot waits after a teleport (one placed right after a teleport landed on the
+-- field it had just left); standing next to an own planter shows "Harvest the <X> Planter",
+-- with "(It's still growing)" before it is ready, and E then asks to harvest early, so E is only
+-- pressed without that suffix. Other players' planters show no prompt of their own.
+-- Placed planters are remembered in bss_planters_<UserId>.json, since nothing in the world
+-- says whose a planter is.
+local managePlanters
+do
+    local MAX_PLANTERS = 3
+    local PLANTER_FIELDS = {
+        Red   = { "Strawberry Field", "Pineapple Patch", "Sunflower Field", "Blue Flower Field", "Coconut Field" },
+        Blue  = { "Blue Flower Field", "Pineapple Patch", "Strawberry Field", "Sunflower Field", "Coconut Field" },
+        White = { "Pineapple Patch", "Sunflower Field", "Coconut Field", "Strawberry Field", "Blue Flower Field" },
+    }
+    local HttpService = game:GetService("HttpService")
+    local file = "bss_planters_" .. tostring(player.UserId) .. ".json"
+    local records = nil          -- { {name=, field=, x=, y=, z=, readyAt=} }
+    local lastRun = 0
+    local planterBackoff = {}
+
+    local function load()
+        if records then return end
+        records = {}
+        if isfile and readfile and isfile(file) then
+            local ok, data = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
+            if ok and type(data) == "table" then records = data end
+        end
+    end
+    local function save()
+        if writefile then pcall(writefile, file, HttpService:JSONEncode(records)) end
+    end
+
+    local function planterTypes()
+        local mod = ReplicatedStorage:FindFirstChild("PlanterTypes")
+        local ok, PT = pcall(require, mod)
+        if not ok or type(PT) ~= "table" then return nil end
+        return PT
+    end
+
+    local function promptText()
+        local pg = player:FindFirstChild("PlayerGui")
+        local sg = pg and pg:FindFirstChild("ScreenGui")
+        local btn = sg and sg:FindFirstChild("ActivateButton", true)
+        if not btn or not btn.Visible then return "" end
+        local lbl = btn:FindFirstChild("TextBox", true) or btn:FindFirstChildWhichIsA("TextLabel", true)
+        return lbl and lbl.Text or ""
+    end
+
+    local function planterModelNear(displayName, pos, radius)
+        local folder = workspace:FindFirstChild("Planters")
+        if not folder then return nil end
+        for _, m in ipairs(instanceChildren(folder)) do
+            if m.Name == displayName and m:IsA("Model") and (m:GetPivot().Position - pos).Magnitude <= radius then
+                return m
+            end
+        end
+        return nil
+    end
+
+    local function harvestReady()
+        local now = os.time()
+        for i = #records, 1, -1 do
+            local rec = records[i]
+            if not state.running or not state.alive then return end
+            if now >= (rec.readyAt or 0) then
+                local pos = Vector3.new(rec.x, rec.y, rec.z)
+                state.status = "Плантер: сбор " .. rec.name
+                state.reason = "Плантер на " .. tostring(rec.field) .. " вырос"
+                teleportTo(CFrame.new(pos + Vector3.new(4, 3, 0)))
+                task.wait(1.5)
+                local txt = promptText()
+                if string.find(txt, "Harvest", 1, true) and not string.find(txt, "growing", 1, true) then
+                    pressKeyE()
+                    task.wait(3)
+                    if not planterModelNear(rec.name, pos, 6) then
+                        table.remove(records, i)
+                        save()
+                    end
+                elseif string.find(txt, "growing", 1, true) then
+                    rec.readyAt = now + 900 -- grows slower than its nominal time; look again later
+                    save()
+                elseif not planterModelNear(rec.name, pos, 6) then
+                    table.remove(records, i) -- harvested by hand or gone
+                    save()
+                end
+            end
+        end
+    end
+
+    local function plantMissing()
+        local free = MAX_PLANTERS - #records
+        if free <= 0 then return end
+        local PT = planterTypes()
+        local stats = getQuestStats(0)
+        if not PT or not stats or type(stats.Eggs) ~= "table" then return end
+        local fields = PLANTER_FIELDS[CONFIG.HiveColor] or PLANTER_FIELDS.Red
+        local used = {}
+        for _, rec in ipairs(records) do used[rec.field] = true; used[rec.name] = true end
+
+        -- Every (reusable planter we hold, wanted field) pair, scored by rewards per hour with the
+        -- planter's own growth bonus on that field, and the field's place in the wanted list
+        local pairs_ = {}
+        for typeName, t in pairs(PT.GetTypes() or {}) do
+            local def = type(t) == "table" and t or PT.Get(typeName)
+            if type(def) == "table" and def.Reusable and def.DisplayName and def.MaxGrowth then
+                local key = string.gsub(def.Name, "[%s%-]", "") .. "Planter"
+                local have = tonumber(stats.Eggs[key]) or 0
+                if have > 0 and not used[def.DisplayName]
+                    and not (planterBackoff[def.DisplayName] and os.clock() < planterBackoff[def.DisplayName]) then
+                    for fi, field in ipairs(fields) do
+                        if not used[field] and isFieldUnlocked(field, state.assessment.beeCount) then
+                            local zones = type(def.GrowthMultipliers) == "table" and def.GrowthMultipliers.Zones
+                            local bonus = (type(zones) == "table" and tonumber(zones[field])) or 1
+                            local score = (tonumber(def.RewardCapacity) or 1) * bonus * (1 - 0.12 * (fi - 1))
+                            table.insert(pairs_, { def = def, field = field, bonus = bonus, score = score })
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(pairs_, function(a, b) return a.score > b.score end)
+
+        for _, p in ipairs(pairs_) do
+            if free <= 0 or not state.running or not state.alive then break end
+            if not used[p.field] and not used[p.def.DisplayName] then
+                local fp = getFieldPart(p.field)
+                if fp then
+                    state.status = string.format("Плантер: %s -> %s", p.def.DisplayName, p.field)
+                    state.reason = "Ставим лучший плантер на поле с нужными ресурсами"
+                    teleportTo(CFrame.new(fp.Position + Vector3.new(0, 4, 0)))
+                    task.wait(3) -- the server must see the character on this field first
+                    fireEvent("PlayerActivesCommand", { Name = p.def.DisplayName })
+                    local model, t0 = nil, os.clock()
+                    repeat
+                        task.wait(0.5)
+                        model = planterModelNear(p.def.DisplayName, fp.Position, math.max(fp.Size.X, fp.Size.Z))
+                    until model or os.clock() - t0 > 8
+                    if model then
+                        local pos = model:GetPivot().Position
+                        table.insert(records, {
+                            name = p.def.DisplayName, field = p.field, x = pos.X, y = pos.Y, z = pos.Z,
+                            readyAt = os.time() + math.floor(p.def.MaxGrowth / p.bonus) + 60,
+                        })
+                        save()
+                        used[p.field] = true; used[p.def.DisplayName] = true
+                        free -= 1
+                    else
+                        planterBackoff[p.def.DisplayName] = os.clock() + 1800
+                    end
+                end
+            end
+        end
+    end
+
+    managePlanters = function()
+        if os.clock() - lastRun < 60 then return false end
+        lastRun = os.clock()
+        load()
+        local _, root = getCharacter()
+        local back = root and root.CFrame
+        local before = #records
+        local readyAny = false
+        for _, rec in ipairs(records) do if os.time() >= (rec.readyAt or 0) then readyAny = true end end
+        if not readyAny and #records >= MAX_PLANTERS then return false end
+        harvestReady()
+        plantMissing()
+        if back then teleportTo(back) end
+        state.planters = records
+        return true
+    end
+end
+
 -- Bloom petals (Riley/Bucko "Petals" quests). Blooms live in workspace.Happenings.PoppablePlants as
 -- Models whose Petal parts carry the colour. Seen live: standing next to a red bloom while swinging
 -- the tool broke it in 0.3 s, three workspace.Particles.PetalPart flew out, and touching each one
@@ -4007,6 +4183,10 @@ local function farmFieldStep()
             -- bag: with instant conversion the bag of a big hive almost never fills
             if os.clock() - lastToyCheck >= 30 then
                 claimDispensersAndClock()
+            end
+            if managePlanters() then
+                assessAccount()
+                break -- back to the field from the top after flying to planters
             end
             if huntBlooms() then
                 assessAccount()
