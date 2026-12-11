@@ -1040,6 +1040,40 @@ do
         return a.endgame and a.hiveColor == "Red"
     end
 
+    -- Royal Jelly is in nearly every recipe (10 per extract, 33 per Hard Wax, 5252 per Caustic
+    -- Wax) and the blender stalled at 2 jelly. JellyDispenser sells it for 1M honey each (from
+    -- ItemPackages.GetCost; seen: 10 bought standing at the machine, RJ 2 -> 12). Keep a stock,
+    -- spending at most RJ_HONEY_SHARE of the honey per purchase so the 2.5T for the scythe still grows.
+    local RJ_STOCK_LOW, RJ_STOCK, RJ_HONEY_SHARE, RJ_PRICE = 300, 1000, 0.05, 1000000
+    local rjBuyAfter = 0
+    local function restockRoyalJelly(stats)
+        if os.clock() < rjBuyAfter then return false end
+        local have = eggCount(stats, "RoyalJelly")
+        if have >= RJ_STOCK_LOW then return false end
+        local honey = tonumber(stats.Honey) or 0
+        local n = math.min(RJ_STOCK - have, math.floor(honey * RJ_HONEY_SHARE / RJ_PRICE))
+        if n < 10 then return false end
+        local events = getEventsFolder()
+        local pkg = events and events:FindFirstChild("ItemPackageEvent")
+        local sh = workspace:FindFirstChild("Shops") and workspace.Shops:FindFirstChild("JellyDispenser")
+        local fl = sh and sh:FindFirstChild("Floor")
+        local part = (fl and fl:IsA("ObjectValue") and fl.Value) or (sh and sh:FindFirstChildWhichIsA("BasePart", true))
+        if not pkg or not part or not part:IsA("BasePart") then rjBuyAfter = os.clock() + 600 return false end
+        local _, root = getCharacter()
+        local back = root and root.CFrame
+        state.status = string.format("Покупка: Royal Jelly x%d", n)
+        state.reason = string.format("Для блендера (Dark Scythe): RJ %d, по 1M мёда", have)
+        teleportTo(part.CFrame + Vector3.new(0, 4, 0))
+        task.wait(0.8)
+        pcall(function() return pkg:InvokeServer("Purchase", { Type = "RoyalJelly", Category = "Eggs", Amount = n }) end)
+        task.wait(0.8)
+        local got = eggCount(getQuestStats(0), "RoyalJelly") - have
+        craftNote = string.format("Блендер: куплено Royal Jelly x%d", got)
+        if got <= 0 then rjBuyAfter = os.clock() + 600 end
+        if back then teleportTo(back) end
+        return got > 0
+    end
+
     manageBlender = function()
         if not darkScytheActive() then return end
         if os.clock() - lastBlenderCheck < 20 then return end
@@ -1049,6 +1083,7 @@ do
         if not bc then return end
         local stats = getQuestStats(0)
         if not stats then return end
+        if restockRoyalJelly(stats) then stats = getQuestStats(0) or stats end
 
         local bs = type(stats.BlenderState) == "table" and stats.BlenderState or nil
         if bs then
