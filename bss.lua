@@ -804,6 +804,22 @@ local function scanActiveQuests()
                             })
                             table.insert(summaryParts, string.format("Petals %s%s %d/%d", tostring(t.Tag[#t.Tag]),
                                 field and (" " .. field) or "", curVal, taskAmt))
+                        elseif not done and t.Type == "Discover Bees" then
+                            -- Royal Jelly turns a bee into a random type, which is how new types
+                            -- get discovered. One jelly per pass, each on the cheapest common bee
+                            -- (getRoyalJellyCell); not in the endgame, where jelly feeds the blender.
+                            if not state.assessment.endgame then
+                                table.insert(feedTargets, {
+                                    key = qname .. "#" .. ti,
+                                    npc = npc,
+                                    questName = qname,
+                                    item = "RoyalJelly",
+                                    amount = taskAmt,
+                                    current = curVal,
+                                    remaining = 1,
+                                })
+                            end
+                            table.insert(summaryParts, string.format("Bee types %d/%d", curVal, taskAmt))
                         elseif not done then
                             local feedItem = parseFeedTask(t)
                             if feedItem then
