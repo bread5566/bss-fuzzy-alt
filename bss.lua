@@ -473,7 +473,10 @@ end
 local function isQuestSkipped(qt)
     if isIgnoredQuestNpc(qt.npc) then return true end
     local a = state.assessment
-    local focus = a.endgame and a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor]
+    -- "a.endgame and ..." is false, not nil, before the endgame; compared with ~= nil that
+    -- skipped every repeatable quest (Polar Bear, Brown Bear) on accounts below EndgameBees
+    if not a.endgame then return false end
+    local focus = a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor]
     return focus ~= nil and qt.repeatable == true and qt.npc ~= focus
 end
 
@@ -743,27 +746,40 @@ local function scanActiveQuests()
                 end
 
                 local summaryParts = {}
-                if type(qdef.Tasks) == "table" then
-                    for ti, t in ipairs(qdef.Tasks) do
+                -- Some quests build their task list from the player's stats (seen: Sticker-Seeker)
+                local tasks = qdef.Tasks
+                if type(tasks) == "function" then
+                    local okT, res = pcall(tasks, stats)
+                    tasks = okT and res or nil
+                end
+                if type(tasks) == "table" then
+                    for ti, t in ipairs(tasks) do
                         local p = (okProg and type(prog) == "table") and prog[ti] or nil
                         local frac = (type(p) == "table" and tonumber(p[1])) or 0
                         local curVal = (type(p) == "table" and tonumber(p[2])) or 0
                         local done = frac >= 1
                         -- Brown Bear pool quests store Amount as a function; Progress()[3] holds the real number
                         local taskAmt = (type(p) == "table" and tonumber(p[3])) or tonumber(t.Amount) or 0
-                        if not done and t.Type == "Collect Pollen" then
+                        local isGoo = t.Type == "Collect Goo"
+                        if not done and (t.Type == "Collect Pollen" or isGoo) then
+                            -- Goo comes off the flowers wherever goo lands, so a goo task is farmed
+                            -- like pollen on its field; with no field and no colour, on the
+                            -- account's own colour (as is plain "Collect N Pollen")
+                            local color = t.Color
+                            if not t.Zone and not color then color = CONFIG.HiveColor end
                             table.insert(questTargets, {
                                 key = qname .. "#" .. ti,
                                 npc = npc,
                                 questName = qname,
                                 zone = t.Zone,
-                                color = t.Color,
+                                color = color,
+                                goo = isGoo,
                                 amount = taskAmt,
                                 current = curVal,
                                 honeyReward = honeyReward,
                                 repeatable = qdef.Repeatable == true,
                             })
-                            local tag = t.Zone or (t.Color and (t.Color .. " Pollen")) or "Pollen"
+                            local tag = (isGoo and "Goo " or "") .. (t.Zone or (t.Color and (t.Color .. " Pollen")) or (isGoo and "" or "Pollen"))
                             table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(taskAmt)))
                         elseif not done and t.Type == "Defeat Monsters" and t.MonsterType then
                             table.insert(mobQuestTargets, {
@@ -1320,7 +1336,8 @@ local DEADLY_MOBS = {
     { pat = "king beetle",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
     { pat = "tunnel bear",  untilBees = CONFIG.AvoidDeadlyMobsUntilBees },
     { pat = "coconut crab", untilBees = 45 },
-    { pat = "stump snail",  untilBees = 45 },
+    -- Stump Snail is not here: it never attacks the player, and avoiding its field kept
+    -- Black Bear's "Solo On The Stump" (1M Stump pollen) waiting for good
 }
 local fieldAvoidUntil = {}
 local avoidLog = {}
@@ -1450,7 +1467,15 @@ local function chooseBestField()
     local bestField, bestReason, bestCost, bestKey = nil, nil, math.huge, nil
     local blockedQuestNote = nil
     local lockedCost, lockedField, lockedReason = nil, nil, nil
+    -- Why each quest target was or was not taken, readable as State.questPick when a quest
+    -- seems ignored (an easy Polar Bear field task once lost to plain colour farming unexplained)
+    local pickLog = {}
+    state.questPick = pickLog
     for _, qt in ipairs(targets) do
+        if qt.canComplete or not qt.key or isQuestSkipped(qt) then
+            table.insert(pickLog, string.format("%s: %s", tostring(qt.key),
+                qt.canComplete and "готов к сдаче" or "пропущен (эндгейм/NPC)"))
+        end
         if not qt.canComplete and qt.key and not isQuestSkipped(qt) then
             local seen = questProgressSeen[qt.key]
             if not seen or (qt.current or 0) > seen.value then
@@ -1478,6 +1503,23 @@ local function chooseBestField()
                 end
             end
 
+            local why
+            if stalled then
+                why = string.format("нет прогресса, отложен ещё %d с", math.floor(questStallUntil[qt.key] - now))
+            elseif candField then
+                why = "кандидат: " .. candField
+            elseif qt.zone then
+                local fb = FIELD_BY_BEES[qt.zone]
+                why = (not fb and "поле неизвестно")
+                    or (bees < fb.bees and ("нужно пчёл: " .. fb.bees))
+                    or (isFieldAvoided(qt.zone) and "поле временно избегается")
+                    or (isFieldThreatened(qt.zone) and "опасный моб у поля")
+                    or (deadlySpawnReadyAt(qt.zone) and ("готов спавн " .. tostring(deadlySpawnReadyAt(qt.zone))))
+                    or "поле не найдено"
+            else
+                why = "нет поля для цвета " .. tostring(qt.color)
+            end
+            table.insert(pickLog, string.format("%s: %s", qt.key, why))
             if not candField and not stalled and qt.zone and deadlySpawnReadyAt(qt.zone) then
                 blockedQuestNote = string.format("Квест %s (%s) ждёт: на %s готов спавн %s",
                     qt.npc, qt.questName, qt.zone, deadlySpawnReadyAt(qt.zone))
