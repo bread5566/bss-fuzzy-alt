@@ -694,6 +694,11 @@ local function taskText(t)
     for k, v in pairs(t) do
         if type(v) == "string" then
             table.insert(parts, v)
+        elseif type(v) == "function" and k == "Description" then
+            -- Pool quests (Riley/Bucko) build their text from the player's stats; seen:
+            -- "Feed 30 Strawberries to your Bees." behind a function, so the task was never fed
+            local ok, txt = pcall(v, getQuestStats())
+            if ok and type(txt) == "string" then table.insert(parts, txt) end
         end
     end
     return string.lower(table.concat(parts, " "))
@@ -3889,6 +3894,83 @@ do
     end
 end
 
+-- Ant Challenge for "Defeat N <...> Ants" quest tasks (Fire, Flying, Army and Giant Ants only
+-- live there). ToyEvent "Ant Challenge" at the toy uses one Ant Pass and moves the player onto
+-- Ant Field by itself; seen on the main account (48 bees), standing still for 60 s: 5 Fire Ants
+-- and ~70 other ants killed, health dipped to 66 once and came back. The challenge ends when
+-- the player leaves the field or dies, so the bot stands there until the ants stop coming,
+-- the quests are done or MAX_SECONDS pass.
+local runAntChallenge
+do
+    local MAX_SECONDS = 360
+    local lastTry = 0
+
+    local function antTasksLeft()
+        local n = 0
+        for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
+            local t = string.lower(tostring(mt.monsterType or ""))
+            if string.find(t, "ant$") and (mt.current or 0) < (mt.amount or 0) and not isQuestSkipped(mt) then
+                n += (mt.amount or 0) - (mt.current or 0)
+            end
+        end
+        return n
+    end
+
+    local function antsOnField(fp)
+        local monsters = workspace:FindFirstChild("Monsters")
+        if not monsters then return 0 end
+        local n = 0
+        for _, m in ipairs(instanceChildren(monsters)) do
+            if string.find(m.Name, "Ant", 1, true) and m:IsA("Model") then
+                local ok, pos = pcall(function() return m:GetPivot().Position end)
+                if ok and isPointInField(pos, fp) then n += 1 end
+            end
+        end
+        return n
+    end
+
+    runAntChallenge = function()
+        if os.clock() - lastTry < 30 then return false end
+        lastTry = os.clock()
+        if antTasksLeft() <= 0 then return false end
+        local stats = getQuestStats(0)
+        local passes = stats and type(stats.Eggs) == "table" and tonumber(stats.Eggs.AntPass) or 0
+        if passes <= 0 then return false end
+        local toy = workspace:FindFirstChild("Toys") and workspace.Toys:FindFirstChild("Ant Challenge")
+        local tp = toy and (toy:FindFirstChild("Platform") or toy:FindFirstChildWhichIsA("BasePart", true))
+        local fp = getFieldPart("Ant Field")
+        if not tp or not fp then return false end
+
+        state.status = "Ant Challenge"
+        state.reason = string.format("Квесты на муравьёв: осталось %d, пропусков %d", antTasksLeft(), passes)
+        teleportTo(tp.CFrame + Vector3.new(0, 4, 0))
+        task.wait(2)
+        fireEvent("ToyEvent", "Ant Challenge")
+        task.wait(4)
+        local _, root = getCharacter()
+        if not root or not isPointInField(root.Position, fp) then
+            lastTry = os.clock() + 1800 -- not started (cooldown or no pass): try again much later
+            return true
+        end
+        local t0, quietSince = os.clock(), nil
+        while state.running and state.alive and os.clock() - t0 < MAX_SECONDS do
+            task.wait(2)
+            _, root = getCharacter()
+            if not root or not isPointInField(root.Position, fp) then break end -- died or moved off
+            if antsOnField(fp) == 0 then
+                quietSince = quietSince or os.clock()
+                if os.clock() - quietSince > 12 then break end
+            else
+                quietSince = nil
+            end
+            state.status = "Ant Challenge"
+            state.reason = string.format("Стоим на Ant Field, %d с", math.floor(os.clock() - t0))
+        end
+        refreshStatsNow()
+        return true
+    end
+end
+
 -- Bloom petals (Riley/Bucko "Petals" quests). Blooms live in workspace.Happenings.PoppablePlants as
 -- Models whose Petal parts carry the colour. Seen live: standing next to a red bloom while swinging
 -- the tool broke it in 0.3 s, three workspace.Particles.PetalPart flew out, and touching each one
@@ -4183,6 +4265,10 @@ local function farmFieldStep()
             -- bag: with instant conversion the bag of a big hive almost never fills
             if os.clock() - lastToyCheck >= 30 then
                 claimDispensersAndClock()
+            end
+            if runAntChallenge() then
+                assessAccount()
+                break
             end
             if managePlanters() then
                 assessAccount()
