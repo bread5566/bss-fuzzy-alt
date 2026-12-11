@@ -49,6 +49,14 @@ local CONFIG = {
     -- their repeatable pool quests (Black Bear "Delve Into Dandelions": 200M pollen) are not worth the time.
     -- Repeatable quests are then taken and farmed only from the colour's quest bee (Riley/Bucko Bee).
     EndgameBees = 40,
+    -- Hive balloon: after the bag is empty the bot stays at the hive until the balloon is converted
+    -- too (measured 2.7M pollen/s on a 48-bee hive, so 600M takes about four minutes). With instant
+    -- conversion the bag hardly fills, so the bot also flies home for the balloon by itself when it
+    -- holds more than BalloonTripBags bags of pollen and the last trip was BalloonTripMinutes ago.
+    DeflateBalloon = true,
+    BalloonMaxSeconds = 360,
+    BalloonTripBags = 2,
+    BalloonTripMinutes = 15,
 }
 
 local function isIgnoredQuestNpc(npc)
@@ -670,6 +678,9 @@ local function scanActiveQuests()
     local questTargets = {}
     local mobQuestTargets = {}
     local feedTargets = {}
+    -- "Catch N <Colour> Bloom Petals [in the X Field]": Have Total tasks tagged Petals/Caught
+    local petalTargets = {}
+    state.assessment.petalTargets = petalTargets
     local stats = getQuestStats()
     local qmod = getQuestsModule()
 
@@ -724,6 +735,19 @@ local function scanActiveQuests()
                                 current = curVal,
                             })
                             table.insert(summaryParts, string.format("%s %d/%d", t.MonsterType, curVal, taskAmt))
+                        elseif not done and type(t.Tag) == "table" and t.Tag[1] == "Petals" and t.Tag[2] == "Caught" then
+                            local field = (t.Tag[3] == "InByColor") and t.Tag[4] or nil
+                            table.insert(petalTargets, {
+                                npc = npc,
+                                questName = qname,
+                                repeatable = qdef.Repeatable == true,
+                                color = t.Tag[#t.Tag],
+                                field = field,
+                                amount = taskAmt,
+                                current = curVal,
+                            })
+                            table.insert(summaryParts, string.format("Petals %s%s %d/%d", tostring(t.Tag[#t.Tag]),
+                                field and (" " .. field) or "", curVal, taskAmt))
                         elseif not done then
                             local feedItem = parseFeedTask(t)
                             if feedItem then
@@ -783,251 +807,255 @@ end
 --------------------------------------------------------------------------------
 -- DARK SCYTHE GOAL AND BLENDER CRAFTING
 --------------------------------------------------------------------------------
--- Red endgame goal. Requirements read from the game (Collectors "Dark Scythe", Red HQ):
--- 250 Riley Bee pool quests, 2.5T honey and the ingredients below.
-local DARK_SCYTHE = {
-    name = "Dark Scythe",
-    honey = 2500000000000,
-    rileyQuests = 250,
-    items = {
-        { key = "RedExtract", amount = 1500 },
-        { key = "Stinger", amount = 150 },
-        { key = "HardWax", amount = 100 },
-        { key = "CausticWax", amount = 50 },
-        { key = "SuperSmoothie", amount = 50 },
-        { key = "InvigoratingVial", amount = 3 },
-    },
-}
+-- Kept in its own scope: the main chunk is at Luau's 200-local limit
+local manageBlender, darkScytheSummary
+do
+    -- Red endgame goal. Requirements read from the game (Collectors "Dark Scythe", Red HQ):
+    -- 250 Riley Bee pool quests, 2.5T honey and the ingredients below.
+    local DARK_SCYTHE = {
+        name = "Dark Scythe",
+        honey = 2500000000000,
+        rileyQuests = 250,
+        items = {
+            { key = "RedExtract", amount = 1500 },
+            { key = "Stinger", amount = 150 },
+            { key = "HardWax", amount = 100 },
+            { key = "CausticWax", amount = 50 },
+            { key = "SuperSmoothie", amount = 50 },
+            { key = "InvigoratingVial", amount = 3 },
+        },
+    }
 
--- Crafts are spread out instead of done at once: a goal item is only crafted up to the least
--- finished goal item plus this share, so shared ingredients (Royal Jelly, Enzymes, Red Extract)
--- are not all sunk into one item while another one still sits at zero.
-local CRAFT_BALANCE_STEP = 0.10
--- Small orders, so the blender keeps switching to whatever is furthest behind (5 min per unit)
-local CRAFT_MAX_UNITS = 6
+    -- Crafts are spread out instead of done at once: a goal item is only crafted up to the least
+    -- finished goal item plus this share, so shared ingredients (Royal Jelly, Enzymes, Red Extract)
+    -- are not all sunk into one item while another one still sits at zero.
+    local CRAFT_BALANCE_STEP = 0.10
+    -- Small orders, so the blender keeps switching to whatever is furthest behind (5 min per unit)
+    local CRAFT_MAX_UNITS = 6
 
-local blenderRecipesMod = nil
-local recipeCache = {}
-local function getRecipe(item)
-    if recipeCache[item] ~= nil then return recipeCache[item] or nil end
-    if not blenderRecipesMod then
-        local m = ReplicatedStorage:FindFirstChild("BlenderRecipes")
-        local ok, mod = pcall(require, m)
-        if ok and type(mod) == "table" then blenderRecipesMod = mod end
+    local blenderRecipesMod = nil
+    local recipeCache = {}
+    local function getRecipe(item)
+        if recipeCache[item] ~= nil then return recipeCache[item] or nil end
+        if not blenderRecipesMod then
+            local m = ReplicatedStorage:FindFirstChild("BlenderRecipes")
+            local ok, mod = pcall(require, m)
+            if ok and type(mod) == "table" then blenderRecipesMod = mod end
+        end
+        local r = nil
+        if blenderRecipesMod and type(blenderRecipesMod.Get) == "function" then
+            local ok, res = pcall(blenderRecipesMod.Get, item)
+            if ok and type(res) == "table" and type(res.Ingredients) == "table" then r = res end
+        end
+        recipeCache[item] = r or false
+        return r
     end
-    local r = nil
-    if blenderRecipesMod and type(blenderRecipesMod.Get) == "function" then
-        local ok, res = pcall(blenderRecipesMod.Get, item)
-        if ok and type(res) == "table" and type(res.Ingredients) == "table" then r = res end
+
+    local function eggCount(stats, key)
+        local eggs = stats and type(stats.Eggs) == "table" and stats.Eggs or {}
+        return tonumber(eggs[key]) or 0
     end
-    recipeCache[item] = r or false
-    return r
-end
 
-local function eggCount(stats, key)
-    local eggs = stats and type(stats.Eggs) == "table" and stats.Eggs or {}
-    return tonumber(eggs[key]) or 0
-end
+    -- Recipe depth: raw items 0, Red Extract 1, Caustic Wax 2 (needs Hard Wax), Super Smoothie 3
+    local depthCache = {}
+    local function recipeDepth(item, seen)
+        if depthCache[item] then return depthCache[item] end
+        seen = seen or {}
+        if seen[item] then return 0 end
+        seen[item] = true
+        local r = getRecipe(item)
+        local d = 0
+        if r then
+            for _, ing in ipairs(r.Ingredients) do
+                d = math.max(d, recipeDepth(ing.Type, seen) + 1)
+            end
+        end
+        depthCache[item] = d
+        return d
+    end
 
--- Recipe depth: raw items 0, Red Extract 1, Caustic Wax 2 (needs Hard Wax), Super Smoothie 3
-local depthCache = {}
-local function recipeDepth(item, seen)
-    if depthCache[item] then return depthCache[item] end
-    seen = seen or {}
-    if seen[item] then return 0 end
-    seen[item] = true
-    local r = getRecipe(item)
-    local d = 0
-    if r then
+    local function craftableNow(stats, item)
+        local r = getRecipe(item)
+        if not r then return 0 end
+        local n = math.huge
         for _, ing in ipairs(r.Ingredients) do
-            d = math.max(d, recipeDepth(ing.Type, seen) + 1)
+            n = math.min(n, math.floor(eggCount(stats, ing.Type) / math.max(1, ing.Amount)))
         end
+        return n == math.huge and 0 or n
     end
-    depthCache[item] = d
-    return d
-end
 
-local function craftableNow(stats, item)
-    local r = getRecipe(item)
-    if not r then return 0 end
-    local n = math.huge
-    for _, ing in ipairs(r.Ingredients) do
-        n = math.min(n, math.floor(eggCount(stats, ing.Type) / math.max(1, ing.Amount)))
-    end
-    return n == math.huge and 0 or n
-end
+    local craftSkipUntil = {}
 
-local craftSkipUntil = {}
-
--- Walks down from `item` to the deepest thing that can actually be put in the blender now.
--- `want` is how many of `item` are still wanted; returns item, count, or nil plus the missing raw item.
-local function resolveCraft(stats, item, want, depth)
-    depth = depth or 0
-    if depth > 8 or want <= 0 then return nil end
-    local r = getRecipe(item)
-    if not r then return nil, item end
-    if craftSkipUntil[item] and os.clock() < craftSkipUntil[item] then return nil end
-    local can = craftableNow(stats, item)
-    if can > 0 then
-        return item, math.max(1, math.min(want, can, CRAFT_MAX_UNITS))
-    end
-    -- Not enough of some ingredient: craft that one first, the hardest-to-get first
-    local bestMissing, bestShort, rawMissing = nil, -1, nil
-    for _, ing in ipairs(r.Ingredients) do
-        local short = ing.Amount * math.min(want, CRAFT_MAX_UNITS) - eggCount(stats, ing.Type)
-        if short > 0 then
-            if getRecipe(ing.Type) then
-                local sub, cnt, raw = resolveCraft(stats, ing.Type, short, depth + 1)
-                if sub then
-                    local d = recipeDepth(sub)
-                    if d > bestShort then
-                        bestShort, bestMissing = d, { sub, cnt }
+    -- Walks down from `item` to the deepest thing that can actually be put in the blender now.
+    -- `want` is how many of `item` are still wanted; returns item, count, or nil plus the missing raw item.
+    local function resolveCraft(stats, item, want, depth)
+        depth = depth or 0
+        if depth > 8 or want <= 0 then return nil end
+        local r = getRecipe(item)
+        if not r then return nil, item end
+        if craftSkipUntil[item] and os.clock() < craftSkipUntil[item] then return nil end
+        local can = craftableNow(stats, item)
+        if can > 0 then
+            return item, math.max(1, math.min(want, can, CRAFT_MAX_UNITS))
+        end
+        -- Not enough of some ingredient: craft that one first, the hardest-to-get first
+        local bestMissing, bestShort, rawMissing = nil, -1, nil
+        for _, ing in ipairs(r.Ingredients) do
+            local short = ing.Amount * math.min(want, CRAFT_MAX_UNITS) - eggCount(stats, ing.Type)
+            if short > 0 then
+                if getRecipe(ing.Type) then
+                    local sub, cnt, raw = resolveCraft(stats, ing.Type, short, depth + 1)
+                    if sub then
+                        local d = recipeDepth(sub)
+                        if d > bestShort then
+                            bestShort, bestMissing = d, { sub, cnt }
+                        end
+                    elseif raw then
+                        rawMissing = rawMissing or raw
                     end
-                elseif raw then
-                    rawMissing = rawMissing or raw
+                else
+                    rawMissing = rawMissing or ing.Type
                 end
+            end
+        end
+        if bestMissing then return bestMissing[1], bestMissing[2] end
+        return nil, rawMissing
+    end
+
+    local craftNote = ""
+
+    -- Next order for the goal: complex items first, each kept near the least finished one
+    local function pickGoalCraft(stats)
+        local minFrac = 1
+        for _, it in ipairs(DARK_SCYTHE.items) do
+            if getRecipe(it.key) then
+                minFrac = math.min(minFrac, eggCount(stats, it.key) / it.amount)
+            end
+        end
+        local order = {}
+        for _, it in ipairs(DARK_SCYTHE.items) do
+            if getRecipe(it.key) then table.insert(order, it) end
+        end
+        table.sort(order, function(x, y) return recipeDepth(x.key) > recipeDepth(y.key) end)
+
+        local allowed = math.min(1, minFrac + CRAFT_BALANCE_STEP)
+        local missing = {}
+        for _, it in ipairs(order) do
+            local have = eggCount(stats, it.key)
+            local cap = math.max(have + 1, math.ceil(allowed * it.amount))
+            local want = math.min(it.amount, cap) - have
+            if want > 0 then
+                local item, count, raw = resolveCraft(stats, it.key, want)
+                if item then
+                    return item, count, it.key
+                elseif raw then
+                    missing[raw] = true
+                end
+            end
+        end
+        local m = {}
+        for k in pairs(missing) do table.insert(m, k) end
+        return nil, nil, nil, table.concat(m, ", ")
+    end
+
+    local blenderOrder = nil      -- our own order: { recipe, count, doneAt, before }
+    local foreignOrderSeen = {}   -- StartTime -> os.clock() when first seen (orders placed by hand)
+    local blenderTimeFactor = 1.0 -- grows if an order turned out not to be finished at doneAt
+    local lastBlenderCheck = 0
+
+    local function darkScytheActive()
+        local a = state.assessment
+        return a.endgame and a.hiveColor == "Red"
+    end
+
+    manageBlender = function()
+        if not darkScytheActive() then return end
+        if os.clock() - lastBlenderCheck < 20 then return end
+        lastBlenderCheck = os.clock()
+        local events = getEventsFolder()
+        local bc = events and events:FindFirstChild("BlenderCommand")
+        if not bc then return end
+        local stats = getQuestStats(0)
+        if not stats then return end
+
+        local bs = type(stats.BlenderState) == "table" and stats.BlenderState or nil
+        if bs then
+            local recipe = tostring(bs.Recipe)
+            local count = tonumber(bs.Count) or 1
+            local r = getRecipe(recipe)
+            local unit = (r and tonumber(r.Time)) or 300
+            local doneAt
+            if blenderOrder and blenderOrder.recipe == recipe then
+                doneAt = blenderOrder.doneAt
             else
-                rawMissing = rawMissing or ing.Type
+                -- Placed by hand: its server StartTime cannot be compared with any client clock,
+                -- so it is only collected once it has surely run its full time since we first saw it
+                local key = tostring(bs.StartTime)
+                foreignOrderSeen[key] = foreignOrderSeen[key] or os.clock()
+                doneAt = foreignOrderSeen[key] + unit * count * blenderTimeFactor + 15
             end
-        end
-    end
-    if bestMissing then return bestMissing[1], bestMissing[2] end
-    return nil, rawMissing
-end
-
-local craftNote = ""
-
--- Next order for the goal: complex items first, each kept near the least finished one
-local function pickGoalCraft(stats)
-    local minFrac = 1
-    for _, it in ipairs(DARK_SCYTHE.items) do
-        if getRecipe(it.key) then
-            minFrac = math.min(minFrac, eggCount(stats, it.key) / it.amount)
-        end
-    end
-    local order = {}
-    for _, it in ipairs(DARK_SCYTHE.items) do
-        if getRecipe(it.key) then table.insert(order, it) end
-    end
-    table.sort(order, function(x, y) return recipeDepth(x.key) > recipeDepth(y.key) end)
-
-    local allowed = math.min(1, minFrac + CRAFT_BALANCE_STEP)
-    local missing = {}
-    for _, it in ipairs(order) do
-        local have = eggCount(stats, it.key)
-        local cap = math.max(have + 1, math.ceil(allowed * it.amount))
-        local want = math.min(it.amount, cap) - have
-        if want > 0 then
-            local item, count, raw = resolveCraft(stats, it.key, want)
-            if item then
-                return item, count, it.key
-            elseif raw then
-                missing[raw] = true
+            if os.clock() < doneAt then
+                craftNote = string.format("Блендер: %s x%d, ~%d мин", recipe, count, math.ceil((doneAt - os.clock()) / 60))
+                return
             end
-        end
-    end
-    local m = {}
-    for k in pairs(missing) do table.insert(m, k) end
-    return nil, nil, nil, table.concat(m, ", ")
-end
-
-local blenderOrder = nil      -- our own order: { recipe, count, doneAt, before }
-local foreignOrderSeen = {}   -- StartTime -> os.clock() when first seen (orders placed by hand)
-local blenderTimeFactor = 1.0 -- grows if an order turned out not to be finished at doneAt
-local lastBlenderCheck = 0
-
-local function darkScytheActive()
-    local a = state.assessment
-    return a.endgame and a.hiveColor == "Red"
-end
-
-local function manageBlender()
-    if not darkScytheActive() then return end
-    if os.clock() - lastBlenderCheck < 20 then return end
-    lastBlenderCheck = os.clock()
-    local events = getEventsFolder()
-    local bc = events and events:FindFirstChild("BlenderCommand")
-    if not bc then return end
-    local stats = getQuestStats(0)
-    if not stats then return end
-
-    local bs = type(stats.BlenderState) == "table" and stats.BlenderState or nil
-    if bs then
-        local recipe = tostring(bs.Recipe)
-        local count = tonumber(bs.Count) or 1
-        local r = getRecipe(recipe)
-        local unit = (r and tonumber(r.Time)) or 300
-        local doneAt
-        if blenderOrder and blenderOrder.recipe == recipe then
-            doneAt = blenderOrder.doneAt
-        else
-            -- Placed by hand: its server StartTime cannot be compared with any client clock,
-            -- so it is only collected once it has surely run its full time since we first saw it
-            local key = tostring(bs.StartTime)
-            foreignOrderSeen[key] = foreignOrderSeen[key] or os.clock()
-            doneAt = foreignOrderSeen[key] + unit * count * blenderTimeFactor + 15
-        end
-        if os.clock() < doneAt then
-            craftNote = string.format("Блендер: %s x%d, ~%d мин", recipe, count, math.ceil((doneAt - os.clock()) / 60))
+            local before = eggCount(stats, recipe)
+            -- StopOrder hands a finished order over (seen: 1 Glue, 343 s after PlaceOrder, Glue 95 -> 96)
+            pcall(function() return bc:InvokeServer("StopOrder") end)
+            task.wait(0.6)
+            local after = getQuestStats(0)
+            local got = eggCount(after, recipe) - before
+            if got >= count then
+                craftNote = string.format("Блендер: забрали %s x%d", recipe, count)
+            else
+                -- Not finished yet: StopOrder cancelled it with a refund. Wait longer next time.
+                blenderTimeFactor = math.min(4, blenderTimeFactor * 1.5)
+                craftNote = string.format("Блендер: %s не был готов (возврат), время x%.1f", recipe, blenderTimeFactor)
+            end
+            blenderOrder = nil
+            refreshStatsNow()
             return
         end
-        local before = eggCount(stats, recipe)
-        -- StopOrder hands a finished order over (seen: 1 Glue, 343 s after PlaceOrder, Glue 95 -> 96)
-        pcall(function() return bc:InvokeServer("StopOrder") end)
-        task.wait(0.6)
-        local after = getQuestStats(0)
-        local got = eggCount(after, recipe) - before
-        if got >= count then
-            craftNote = string.format("Блендер: забрали %s x%d", recipe, count)
+
+        local item, count, forGoal, missing = pickGoalCraft(stats)
+        if not item then
+            craftNote = (missing and missing ~= "") and ("Блендер: не хватает " .. missing) or "Блендер: крафт по цели не нужен"
+            return
+        end
+        local ok, res = pcall(function()
+            return bc:InvokeServer("PlaceOrder", { Recipe = item, Count = count })
+        end)
+        if ok and type(res) == "table" then
+            local r = getRecipe(item)
+            local unit = (r and tonumber(r.Time)) or 300
+            blenderOrder = { recipe = item, count = count, doneAt = os.clock() + unit * count * blenderTimeFactor + 15 }
+            craftNote = string.format("Блендер: %s x%d (для %s)", item, count, forGoal)
+            state.reason = craftNote
+            refreshStatsNow()
         else
-            -- Not finished yet: StopOrder cancelled it with a refund. Wait longer next time.
-            blenderTimeFactor = math.min(4, blenderTimeFactor * 1.5)
-            craftNote = string.format("Блендер: %s не был готов (возврат), время x%.1f", recipe, blenderTimeFactor)
-        end
-        blenderOrder = nil
-        refreshStatsNow()
-        return
-    end
-
-    local item, count, forGoal, missing = pickGoalCraft(stats)
-    if not item then
-        craftNote = (missing and missing ~= "") and ("Блендер: не хватает " .. missing) or "Блендер: крафт по цели не нужен"
-        return
-    end
-    local ok, res = pcall(function()
-        return bc:InvokeServer("PlaceOrder", { Recipe = item, Count = count })
-    end)
-    if ok and type(res) == "table" then
-        local r = getRecipe(item)
-        local unit = (r and tonumber(r.Time)) or 300
-        blenderOrder = { recipe = item, count = count, doneAt = os.clock() + unit * count * blenderTimeFactor + 15 }
-        craftNote = string.format("Блендер: %s x%d (для %s)", item, count, forGoal)
-        state.reason = craftNote
-        refreshStatsNow()
-    else
-        -- Usually a badge requirement (Red Extract needs 3 Mushroom badges)
-        craftSkipUntil[item] = os.clock() + 1800
-        craftNote = "Блендер: заказ " .. item .. " не принят, пропуск 30 мин"
-    end
-end
-
--- One-line progress toward the goal for the menu
-local function darkScytheSummary(stats)
-    stats = stats or getClientStats()
-    if not stats then return "" end
-    local totals = type(stats.Totals) == "table" and stats.Totals or {}
-    local qpc = type(totals.QuestPoolCounts) == "table" and totals.QuestPoolCounts or {}
-    local parts = {
-        string.format("Riley %d/%d", tonumber(qpc["Riley Bee"]) or 0, DARK_SCYTHE.rileyQuests),
-        string.format("мёд %s/%s", formatNumber(tonumber(stats.Honey) or 0), formatNumber(DARK_SCYTHE.honey)),
-    }
-    for _, it in ipairs(DARK_SCYTHE.items) do
-        local have = eggCount(stats, it.key)
-        if have < it.amount then
-            table.insert(parts, string.format("%s %d/%d", it.key, have, it.amount))
+            -- Usually a badge requirement (Red Extract needs 3 Mushroom badges)
+            craftSkipUntil[item] = os.clock() + 1800
+            craftNote = "Блендер: заказ " .. item .. " не принят, пропуск 30 мин"
         end
     end
-    return DARK_SCYTHE.name .. ": " .. table.concat(parts, ", ") .. (craftNote ~= "" and (" | " .. craftNote) or "")
+
+    -- One-line progress toward the goal for the menu
+    darkScytheSummary = function(stats)
+        stats = stats or getClientStats()
+        if not stats then return "" end
+        local totals = type(stats.Totals) == "table" and stats.Totals or {}
+        local qpc = type(totals.QuestPoolCounts) == "table" and totals.QuestPoolCounts or {}
+        local parts = {
+            string.format("Riley %d/%d", tonumber(qpc["Riley Bee"]) or 0, DARK_SCYTHE.rileyQuests),
+            string.format("мёд %s/%s", formatNumber(tonumber(stats.Honey) or 0), formatNumber(DARK_SCYTHE.honey)),
+        }
+        for _, it in ipairs(DARK_SCYTHE.items) do
+            local have = eggCount(stats, it.key)
+            if have < it.amount then
+                table.insert(parts, string.format("%s %d/%d", it.key, have, it.amount))
+            end
+        end
+        return DARK_SCYTHE.name .. ": " .. table.concat(parts, ", ") .. (craftNote ~= "" and (" | " .. craftNote) or "")
+    end
 end
 
 local function determinePhaseAndNextGoal(a)
@@ -1817,6 +1845,22 @@ local function activateTool()
     fireEvent("ToolCollect")
 end
 
+local lastBalloonTrip = 0
+
+-- Pollen in the hive balloon (server stats; the client cache lags)
+local function getBalloonPollen(maxAge)
+    local st = getQuestStats(maxAge)
+    local hb = st and type(st.HiveBalloon) == "table" and st.HiveBalloon
+    return hb and tonumber(hb.Pollen) or 0
+end
+
+local function balloonTripDue()
+    if not CONFIG.DeflateBalloon then return false end
+    if os.clock() - lastBalloonTrip < CONFIG.BalloonTripMinutes * 60 then return false end
+    local cap = tonumber(state.assessment.capacity) or 0
+    return cap > 0 and getBalloonPollen() > cap * CONFIG.BalloonTripBags
+end
+
 local function convertPollenAtHive()
     local hive = state.assessment.hive or claimFreeHiveIfNeeded()
     if not hive then
@@ -1829,8 +1873,12 @@ local function convertPollenAtHive()
     if not hiveCF then return end
 
     state.status = "Телепорт к улью (конвертация)"
-    state.reason = string.format("Рюкзак заполнен (%s/%s) — конвертация мёда в улье",
-        formatNumber(state.assessment.pollen), formatNumber(state.assessment.capacity))
+    local bagFull = (tonumber(state.assessment.capacity) or 0) > 0
+        and (tonumber(state.assessment.pollen) or 0) >= state.assessment.capacity * CONFIG.BackpackFillThreshold
+    state.reason = bagFull
+        and string.format("Рюкзак заполнен (%s/%s) — конвертация мёда в улье",
+            formatNumber(state.assessment.pollen), formatNumber(state.assessment.capacity))
+        or "Летим сдувать шарик (рюкзак почти пуст, шарик большой)"
     teleportTo(hiveCF)
     task.wait(0.35)
     fireEvent("PlayerHiveCommand", "ToggleHoneyMaking")
@@ -1869,6 +1917,34 @@ local function convertPollenAtHive()
             fireEvent("PlayerHiveCommand", "ToggleHoneyMaking")
         end
         task.wait(0.35)
+    end
+
+    -- Stay for the balloon: it only converts while honey making is on at the hive
+    if CONFIG.DeflateBalloon and state.alive and state.running then
+        lastBalloonTrip = os.clock()
+        local start = os.clock()
+        local best = getBalloonPollen(0)
+        local bestAt = os.clock()
+        local cap = tonumber(state.assessment.capacity) or 0
+        while state.alive and state.running and best > math.max(cap * 0.02, 1)
+            and os.clock() - start < CONFIG.BalloonMaxSeconds
+        do
+            state.status = "Сдуваем шарик"
+            state.reason = string.format("В шарике %s пыльцы", formatNumber(best))
+            task.wait(3)
+            local b = getBalloonPollen(0)
+            if b < best then
+                best, bestAt = b, os.clock()
+            elseif os.clock() - bestAt > 20 then
+                break -- not going down any more (honey making got switched off?)
+            end
+            local _, root = getCharacter()
+            if root and (root.Position - hiveCF.Position).Magnitude > 14 then
+                teleportTo(hiveCF)
+                task.wait(0.3)
+                fireEvent("PlayerHiveCommand", "ToggleHoneyMaking")
+            end
+        end
     end
     task.wait(0.3)
 end
@@ -3460,6 +3536,129 @@ local function placeSprinklers(fieldName, fieldCF)
     end
 end
 
+-- Bloom petals (Riley/Bucko "Petals" quests). Blooms live in workspace.Happenings.PoppablePlants as
+-- Models whose Petal parts carry the colour. Seen live: standing next to a red bloom while swinging
+-- the tool broke it in 0.3 s, three workspace.Particles.PetalPart flew out, and touching each one
+-- moved "Catch Red Bloom Petals" from 3 to 6.
+local huntBlooms
+do
+    -- Red is measured; the blue and white petal colours are INFERRED from blooms seen on blue/white fields
+    local PETAL_COLORS = {
+        Red = { ["Bright red"] = true },
+        Blue = { ["Lapis"] = true, ["Cyan"] = true, ["Bright blue"] = true },
+        White = { ["Institutional white"] = true },
+    }
+    local lastHunt = 0
+    local badBloom = setmetatable({}, { __mode = "k" })
+
+    local function bloomColor(b)
+        local col = nil
+        for _, c in ipairs(instanceChildren(b)) do
+            if c.Name == "Petal" and c:IsA("BasePart") then
+                local found = nil
+                for name, set in pairs(PETAL_COLORS) do
+                    if set[c.BrickColor.Name] then found = name end
+                end
+                if not found or (col and col ~= found) then return nil end
+                col = found
+            end
+        end
+        return col
+    end
+
+    local function bloomField(pos)
+        local zones = workspace:FindFirstChild("FlowerZones")
+        if not zones then return nil end
+        for _, f in ipairs(instanceChildren(zones)) do
+            if f:IsA("BasePart") then
+                local rel = f.CFrame:PointToObjectSpace(pos)
+                if math.abs(rel.X) <= f.Size.X / 2 and math.abs(rel.Z) <= f.Size.Z / 2 and math.abs(rel.Y) < 25 then
+                    return f.Name
+                end
+            end
+        end
+        return nil
+    end
+
+    -- A bloom that some active petal task can use, closest first
+    local function findBloom(pos)
+        local plants = workspace:FindFirstChild("Happenings") and workspace.Happenings:FindFirstChild("PoppablePlants")
+        if not plants then return nil end
+        local tasks = {}
+        for _, pt in ipairs(state.assessment.petalTargets or {}) do
+            if (pt.current or 0) < (pt.amount or 0) and not isQuestSkipped(pt) then
+                table.insert(tasks, pt)
+            end
+        end
+        if #tasks == 0 then return nil end
+        local best, bestD, bestTask = nil, math.huge, nil
+        for _, b in ipairs(instanceChildren(plants)) do
+            if b:IsA("Model") and not badBloom[b] then
+                local col = bloomColor(b)
+                local p = b:GetPivot().Position
+                local field = col and bloomField(p)
+                if field and isFieldUnlocked(field, state.assessment.beeCount) then
+                    for _, pt in ipairs(tasks) do
+                        if pt.color == col and (not pt.field or pt.field == field) then
+                            local d = (p - pos).Magnitude
+                            -- Field-specific tasks first: their blooms are the rare ones
+                            if pt.field then d = d - 10000 end
+                            if d < bestD then best, bestD, bestTask = b, d, pt end
+                        end
+                    end
+                end
+            end
+        end
+        return best, bestTask
+    end
+
+    huntBlooms = function()
+        if os.clock() - lastHunt < 8 then return false end
+        lastHunt = os.clock()
+        local char, r = getCharacter()
+        if not r then return false end
+        local bloom, petalTask = findBloom(r.Position)
+        if not bloom then return false end
+        local core = bloom:FindFirstChild("CorePart") or bloom:FindFirstChildWhichIsA("BasePart")
+        if not core then return false end
+        state.status = "Цветок: " .. tostring(petalTask.field or petalTask.color)
+        state.reason = string.format("Квест %s: лепестки %s %d/%d", petalTask.npc, petalTask.color, petalTask.current or 0, petalTask.amount or 0)
+
+        local petals = {}
+        local particles = workspace:FindFirstChild("Particles")
+        local conn = particles and particles.ChildAdded:Connect(function(c)
+            if typeof(c) == "Instance" and c.Name == "PetalPart" then table.insert(petals, c) end
+        end)
+        teleportTo(CFrame.new(core.Position + Vector3.new(2, 2, 0)))
+        task.wait(0.25)
+        local tool = char and char:FindFirstChildOfClass("Tool")
+        local t0 = os.clock()
+        while bloom.Parent and os.clock() - t0 < 5 and state.running do
+            if tool then pcall(function() tool:Activate() end) end
+            fireEvent("ToolCollect")
+            task.wait(0.12)
+        end
+        if bloom.Parent then badBloom[bloom] = true end
+        -- Catch the petals by touching each one
+        local t1 = os.clock()
+        while os.clock() - t1 < 6 and state.running do
+            local any = false
+            for _, pp in ipairs(petals) do
+                if pp.Parent and pp:IsA("BasePart") then
+                    any = true
+                    teleportTo(CFrame.new(pp.Position + Vector3.new(0, 1, 0)))
+                    task.wait(0.15)
+                end
+            end
+            if not any then break end
+            task.wait(0.1)
+        end
+        if conn then conn:Disconnect() end
+        task.delay(0.6, refreshStatsNow)
+        return true
+    end
+end
+
 -- Precise Bee "sniper" crosshairs: workspace.Particles.Crosshair, a flat 5x5 MeshPart that lives
 -- about 2.7 s and comes in threes, 0.2 s apart (seen live on a 48-bee red hive; Red flip/flop
 -- for the normal bee, Alder for the gifted one). Each of the three has to be walked through in
@@ -3566,7 +3765,7 @@ local function farmFieldStep()
         state.assessment.pollen = pollen
         state.assessment.capacity = capacity
 
-        if capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold then
+        if (capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold) or balloonTripDue() then
             local convertStart = os.clock()
             convertPollenAtHive()
             autoBuyHiveSlot()
@@ -3606,6 +3805,10 @@ local function farmFieldStep()
         if now - lastQuestCheck >= 5 then
             lastQuestCheck = now
             manageBlender() -- rate-limited to one server check per 20 s
+            if huntBlooms() then
+                assessAccount()
+                break -- re-enter the field from the top after flying to a bloom
+            end
             local stats = getQuestStats()
             local qmod = getQuestsModule()
             if stats and qmod then
