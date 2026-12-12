@@ -114,9 +114,9 @@ local CONFIG = {
     BalloonTripMinutes = 15,
     -- Extra trips to the hive only to deflate a big balloon (off: deflate only with a full bag)
     BalloonSeparateTrips = false,
-    -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
-    -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
-    AntChallengeEveryMinutes = 120,
+    -- Ant Challenge whenever a quest wants ants and there is a pass, at most this often (0 = never).
+    -- It was 120 to save passes, which left Riley's Fire Ant tasks waiting for two hours.
+    AntChallengeEveryMinutes = 3,
     -- Endgame: hunt Rhino Beetles/Mantises for blueberries and Ladybugs/Scorpions for strawberries
     -- while the blender's stock of that berry is below this (0 = never)
     BerryFromMobsBelow = 500,
