@@ -788,7 +788,14 @@ local function scanActiveQuests()
                         -- Brown Bear pool quests store Amount as a function; Progress()[3] holds the real number
                         local taskAmt = (type(p) == "table" and tonumber(p[3])) or tonumber(t.Amount) or 0
                         local isGoo = t.Type == "Collect Goo"
-                        if not done and (t.Type == "Collect Pollen" or isGoo) then
+                        -- "Collect 500 Pollen with the Rake" (Tag = "Rake") only counts pollen from
+                        -- that tool or source; farming it as plain pollen kept the main account on
+                        -- Pepper Patch for hours at 0/500, and its small remainder outbid every
+                        -- other quest. Such tasks are left alone.
+                        local toolOnly = (t.Type == "Collect Pollen" or isGoo) and type(t.Tag) == "string" and t.Tag ~= ""
+                        if not done and toolOnly then
+                            table.insert(summaryParts, string.format("%s: только %s, пропуск", t.Type, t.Tag))
+                        elseif not done and (t.Type == "Collect Pollen" or isGoo) then
                             -- Goo comes off the flowers wherever goo lands, so a goo task is farmed
                             -- like pollen on its field; with no field and no colour, on the
                             -- account's own colour (as is plain "Collect N Pollen")
@@ -3802,6 +3809,22 @@ do
         return lbl and lbl.Text or ""
     end
 
+    local function invKey(def)
+        return string.gsub(def.Name, "[%s%-]", "") .. "Planter"
+    end
+    local function invCount(displayName)
+        local PT = planterTypes()
+        local stats = getQuestStats(0)
+        if not PT or not stats or type(stats.Eggs) ~= "table" then return nil end
+        for typeName, t in pairs(PT.GetTypes() or {}) do
+            local def = type(t) == "table" and t or PT.Get(typeName)
+            if type(def) == "table" and def.DisplayName == displayName then
+                return tonumber(stats.Eggs[invKey(def)]) or 0
+            end
+        end
+        return nil
+    end
+
     local function planterModelNear(displayName, pos, radius)
         local folder = workspace:FindFirstChild("Planters")
         if not folder then return nil end
@@ -3811,6 +3834,49 @@ do
             end
         end
         return nil
+    end
+
+    -- A reusable planter that is out of the inventory, was placed recently (PlayerActiveTimes) and
+    -- has no record is ours and lost: seen, a Tacky Planter grown on Sunflower Field for hours with
+    -- no record. Its model is the one of that name on a wanted field not already recorded.
+    local function adoptLost()
+        local PT = planterTypes()
+        local stats = getQuestStats(0)
+        if not PT or not stats or type(stats.Eggs) ~= "table" or type(stats.PlayerActiveTimes) ~= "table" then return end
+        local recorded = {}
+        for _, rec in ipairs(records) do recorded[rec.name] = true end
+        local folder = workspace:FindFirstChild("Planters")
+        local fields = PLANTER_FIELDS[CONFIG.HiveColor] or PLANTER_FIELDS.Red
+        local now = os.time()
+        for typeName, t in pairs(PT.GetTypes() or {}) do
+            local def = type(t) == "table" and t or PT.Get(typeName)
+            if type(def) == "table" and def.Reusable and def.DisplayName and def.MaxGrowth
+                and not recorded[def.DisplayName] and (tonumber(stats.Eggs[invKey(def)]) or 0) == 0 then
+                local placedAt = tonumber(stats.PlayerActiveTimes[def.DisplayName])
+                if placedAt and now - placedAt < def.MaxGrowth * 3 then
+                    for _, m in ipairs(folder and instanceChildren(folder) or {}) do
+                        if m.Name == def.DisplayName and m:IsA("Model") then
+                            local pos = m:GetPivot().Position
+                            for _, field in ipairs(fields) do
+                                local fp = getFieldPart(field)
+                                if fp and isPointInField(pos + Vector3.new(0, 2, 0), fp) then
+                                    local zones = type(def.GrowthMultipliers) == "table" and def.GrowthMultipliers.Zones
+                                    local bonus = (type(zones) == "table" and tonumber(zones[field])) or 1
+                                    table.insert(records, {
+                                        name = def.DisplayName, field = field, x = pos.X, y = pos.Y, z = pos.Z,
+                                        readyAt = math.floor(placedAt + def.MaxGrowth / bonus) + 60,
+                                    })
+                                    recorded[def.DisplayName] = true
+                                    save()
+                                    break
+                                end
+                            end
+                        end
+                        if recorded[def.DisplayName] then break end
+                    end
+                end
+            end
+        end
     end
 
     local function harvestReady()
@@ -3826,16 +3892,23 @@ do
                 task.wait(1.5)
                 local txt = promptText()
                 if string.find(txt, "Harvest", 1, true) and not string.find(txt, "growing", 1, true) then
+                    -- Checked by the planter coming back into the inventory (and the model going),
+                    -- not by the model alone
+                    local before = invCount(rec.name)
                     pressKeyE()
                     task.wait(3)
-                    if not planterModelNear(rec.name, pos, 6) then
+                    local after = invCount(rec.name)
+                    if (before and after and after > before) or not planterModelNear(rec.name, pos, 15) then
                         table.remove(records, i)
+                        save()
+                    else
+                        rec.readyAt = now + 60 -- the press did not take: try again in a minute
                         save()
                     end
                 elseif string.find(txt, "growing", 1, true) then
                     rec.readyAt = now + 900 -- grows slower than its nominal time; look again later
                     save()
-                elseif not planterModelNear(rec.name, pos, 6) then
+                elseif not planterModelNear(rec.name, pos, 15) then
                     table.remove(records, i) -- harvested by hand or gone
                     save()
                 end
@@ -3885,14 +3958,31 @@ do
                     state.reason = "Ставим лучший плантер на поле с нужными ресурсами"
                     teleportTo(CFrame.new(fp.Position + Vector3.new(0, 4, 0)))
                     task.wait(3) -- the server must see the character on this field first
+                    -- Placement is confirmed by the inventory count dropping or a new model of this
+                    -- name by the character. Waiting 8 s for any model of the name on the field
+                    -- missed one placement, which then went unrecorded and was never harvested.
+                    local existing = {}
+                    local folder = workspace:FindFirstChild("Planters")
+                    for _, m in ipairs(folder and instanceChildren(folder) or {}) do existing[m] = true end
+                    local before = invCount(p.def.DisplayName)
                     fireEvent("PlayerActivesCommand", { Name = p.def.DisplayName })
-                    local model, t0 = nil, os.clock()
+                    local model, placed, t0 = nil, false, os.clock()
                     repeat
                         task.wait(0.5)
-                        model = planterModelNear(p.def.DisplayName, fp.Position, math.max(fp.Size.X, fp.Size.Z))
-                    until model or os.clock() - t0 > 8
-                    if model then
-                        local pos = model:GetPivot().Position
+                        for _, m in ipairs(folder and instanceChildren(folder) or {}) do
+                            if not existing[m] and m.Name == p.def.DisplayName and m:IsA("Model")
+                                and (m:GetPivot().Position - fp.Position).Magnitude <= math.max(fp.Size.X, fp.Size.Z) then
+                                model = m
+                            end
+                        end
+                        if not model and os.clock() - t0 > 2 then
+                            local now = invCount(p.def.DisplayName)
+                            placed = before and now and now < before
+                        end
+                    until model or os.clock() - t0 > 15
+                    if model or placed then
+                        local _, cr = getCharacter()
+                        local pos = model and model:GetPivot().Position or (cr and cr.Position) or fp.Position
                         table.insert(records, {
                             name = p.def.DisplayName, field = p.field, x = pos.X, y = pos.Y, z = pos.Z,
                             readyAt = os.time() + math.floor(p.def.MaxGrowth / p.bonus) + 60,
@@ -3915,6 +4005,7 @@ do
         local _, root = getCharacter()
         local back = root and root.CFrame
         local before = #records
+        adoptLost()
         local readyAny = false
         for _, rec in ipairs(records) do if os.time() >= (rec.readyAt or 0) then readyAny = true end end
         if not readyAny and #records >= MAX_PLANTERS then return false end
