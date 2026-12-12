@@ -4742,6 +4742,13 @@ local function pickCrosshair(fieldPart, pos, threats)
 end
 
 local function farmFieldStep()
+    -- Bosses and the Ant Challenge come before mob hunting: they were only checked inside the
+    -- field loop, which a steady round of berry and quest mobs kept the bot out of, so an ant
+    -- quest (Riley's Fire Ants) waited with passes in hand. Both rate-limit themselves.
+    if runBosses() or runAntChallenge() then
+        assessAccount()
+        return
+    end
     -- Прерываемся на квестовых мобов, если их спавнеры не на кд
     local mobTarget = findReadyMobQuestTarget()
     if mobTarget then
