@@ -97,6 +97,9 @@ local CONFIG = {
     BalloonMaxSeconds = 360,
     BalloonTripBags = 2,
     BalloonTripMinutes = 15,
+    -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
+    -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
+    AntChallengeEveryMinutes = 120,
 }
 
 local function isIgnoredQuestNpc(npc)
@@ -3531,6 +3534,7 @@ local function checkMustLeaveField(fieldName, threats, hum)
         table.insert(avoidLog, string.format("%s %s mob@%s me@%s", fieldName, tostring(mobName),
             mr and string.format("%.0f,%.0f,%.0f", mr.Position.X, mr.Position.Y, mr.Position.Z) or "?",
             root and string.format("%.0f,%.0f,%.0f", root.Position.X, root.Position.Y, root.Position.Z) or "?"))
+        if #avoidLog > 50 then table.remove(avoidLog, 1) end
         return string.format("Рядом %s — уходим с %s на %d с", tostring(mobName), fieldName, CONFIG.FieldAvoidSeconds)
     end
     if hum and #threats > 0 and hum.Health > 0 and hum.Health < hum.MaxHealth * CONFIG.RetreatHealthFraction then
@@ -3549,7 +3553,7 @@ local function huntMobQuestStep(mobTarget)
     task.wait(0.25)
 
     local startAt = os.clock()
-    local prevMobPositions = {}
+    local prevMobPositions = setmetatable({}, { __mode = "k" })
     local lastDt = 0.016
     local patrolAngle = 0
     local sawThreat = false
@@ -3683,7 +3687,7 @@ local function isPointInField(pos, fieldPart)
 end
 
 local function placeSprinklers(fieldName, fieldCF)
-    if sprinklerField == fieldName or os.clock() < sprinklerRetryAt then return end
+    if os.clock() < sprinklerRetryAt then return end
     local stats = getClientStats()
     local eq = stats and tostring(stats.EquippedSprinkler or "")
     local n = SPRINKLER_COUNT[eq]
@@ -3691,6 +3695,13 @@ local function placeSprinklers(fieldName, fieldCF)
     local ev = events and events:FindFirstChild("PlayerActivesCommand")
     local fieldPart = getFieldPart(fieldName)
     if not n or not ev or not fieldPart then return end
+    -- Remembering the field alone was not enough: after an Ant Challenge the bot came back to
+    -- its field and put nothing down, believing the sprinkler was still there. So a gadget of
+    -- the equipped type has to be standing on the field as well.
+    if sprinklerField == fieldName
+        and sprinklerNear(eq, fieldCF.Position, math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.5) then
+        return
+    end
     state.status = "Спринклеры: " .. fieldName
     state.reason = string.format("Ставим %s (%d шт.)", eq, n)
     local placed = 0
@@ -3700,7 +3711,9 @@ local function placeSprinklers(fieldName, fieldCF)
         local off = (n > 1) and Vector3.new(math.cos(ang) * 10, 0, math.sin(ang) * 10) or Vector3.zero
         local spot = fieldCF + off
         teleportTo(spot)
-        task.wait(0.35)
+        -- The server places a gadget where it last saw the character; right after a teleport
+        -- that can still be the previous field (seen with planters)
+        task.wait(1.5)
         local _, r = getCharacter()
         if r and isPointInField(r.Position, fieldPart) then
             pcall(function() ev:FireServer({ Name = "Sprinkler Builder" }) end)
@@ -3992,7 +4005,10 @@ do
         return n
     end
 
+    local lastRun = -math.huge
     runAntChallenge = function()
+        local every = (CONFIG.AntChallengeEveryMinutes or 0) * 60
+        if every <= 0 or os.clock() - lastRun < every then return false end
         if os.clock() - lastTry < 30 then return false end
         lastTry = os.clock()
         if antTasksLeft() <= 0 then return false end
@@ -4004,6 +4020,7 @@ do
         local fp = getFieldPart("Ant Field")
         if not tp or not fp then return false end
 
+        lastRun = os.clock()
         state.status = "Ant Challenge"
         state.reason = string.format("Квесты на муравьёв: осталось %d, пропусков %d", antTasksLeft(), passes)
         teleportTo(tp.CFrame + Vector3.new(0, 4, 0))
@@ -4012,6 +4029,7 @@ do
         task.wait(4)
         local _, root = getCharacter()
         if not root or not isPointInField(root.Position, fp) then
+            lastRun = -math.huge
             lastTry = os.clock() + 1800 -- not started (cooldown or no pass): try again much later
             return true
         end
@@ -4268,10 +4286,14 @@ local function farmFieldStep()
     local lastToolAt = 0
     local currentToken = nil
     local tokenPickedAt = 0
-    local ignoredTokens = {}
+    -- Weak keys and pruning: with instant conversion the bag never fills, so this loop can run
+    -- for hours on one field, and every token picked up used to stay in ignoredTokens for good,
+    -- holding thousands of destroyed token instances alive over a long session.
+    local ignoredTokens = setmetatable({}, { __mode = "k" })
+    local lastTokenPrune = os.clock()
     local lastProgressPos = root.Position
     local lastProgressAt = os.clock()
-    local prevMobPositions = {}
+    local prevMobPositions = setmetatable({}, { __mode = "k" })
     local crossTarget, crossHold = nil, false
     local lastDt = 0.016
     local readyMobs, _, readyMobNames = getFieldMonsterTimers(fieldPart)
@@ -4329,6 +4351,12 @@ local function farmFieldStep()
         end
 
         local now = os.clock()
+        if now - lastTokenPrune >= 30 then
+            lastTokenPrune = now
+            for tok, untilTime in pairs(ignoredTokens) do
+                if untilTime < now or not tok.Parent then ignoredTokens[tok] = nil end
+            end
+        end
         if now - lastQuestCheck >= 5 then
             lastQuestCheck = now
             manageBlender() -- rate-limited to one server check per 20 s
