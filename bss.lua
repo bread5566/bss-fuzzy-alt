@@ -820,6 +820,22 @@ local function scanActiveQuests()
                             })
                             local tag = (isGoo and "Goo " or "") .. (t.Zone or (t.Color and (t.Color .. " Pollen")) or (isGoo and "" or "Pollen"))
                             table.insert(summaryParts, string.format("%s %s/%s", tag, formatNumber(curVal), formatNumber(taskAmt)))
+                        elseif not done and t.Type == "Collect Tokens" and (t.Tag == "Strawberry" or t.Tag == "Blueberry") then
+                            -- Berry tokens drop from mobs: strawberries from Ladybugs and Scorpions,
+                            -- blueberries from Rhino Beetles and Mantises (seen: Riley's "Collect 70
+                            -- Strawberry Tokens" never moved while the bot farmed pollen)
+                            local mobs = (t.Tag == "Strawberry") and { "Ladybug", "Scorpion" } or { "Rhino Beetle", "Mantis" }
+                            for _, mob in ipairs(mobs) do
+                                table.insert(mobQuestTargets, {
+                                    npc = npc,
+                                    questName = qname,
+                                    monsterType = mob,
+                                    repeatable = qdef.Repeatable == true,
+                                    amount = taskAmt,
+                                    current = curVal,
+                                })
+                            end
+                            table.insert(summaryParts, string.format("%s tokens %d/%d", t.Tag, curVal, taskAmt))
                         elseif not done and t.Type == "Defeat Monsters" and t.MonsterType then
                             table.insert(mobQuestTargets, {
                                 npc = npc,
