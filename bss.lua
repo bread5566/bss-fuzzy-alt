@@ -20,6 +20,8 @@ if writefile then
     local gen = _G.BSS_HeartbeatGen -- a reloaded bot starts a new loop; the old one stops
     task.spawn(function()
         local file = "bss_heartbeat_" .. tostring(player.UserId) .. ".txt"
+        local memFile = "bss_memory_" .. tostring(player.UserId) .. ".txt"
+        local memLog, tick = {}, 0
         while _G.BSS_HeartbeatGen == gen do
             local status = "ingame"
             pcall(function()
@@ -30,6 +32,19 @@ if writefile then
                 end
             end)
             pcall(writefile, file, string.format("%d %s\n", os.time(), status))
+            -- Memory journal, every 5 min, for finding a leak over a long session without exec:
+            -- Lua heap in KB and the size of the folders the bot works with (last 288 = 24 h)
+            tick += 1
+            if tick % 30 == 1 then
+                local function count(name)
+                    local f = workspace:FindFirstChild(name)
+                    return f and #f:GetChildren() or -1
+                end
+                table.insert(memLog, string.format("%s lua=%dKB tokens=%d particles=%d gadgets=%d",
+                    os.date("%H:%M"), math.floor(gcinfo()), count("Collectibles"), count("Particles"), count("Gadgets")))
+                if #memLog > 288 then table.remove(memLog, 1) end
+                pcall(writefile, memFile, table.concat(memLog, "\n") .. "\n")
+            end
             task.wait(10)
         end
     end)
