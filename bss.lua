@@ -105,13 +105,15 @@ local CONFIG = {
     -- Repeatable quests are then taken and farmed only from the colour's quest bee (Riley/Bucko Bee).
     EndgameBees = 40,
     -- Hive balloon: after the bag is empty the bot stays at the hive until the balloon is converted
-    -- too (measured 2.7M pollen/s on a 48-bee hive, so 600M takes about four minutes). With instant
-    -- conversion the bag hardly fills, so the bot also flies home for the balloon by itself when it
-    -- holds more than BalloonTripBags bags of pollen and the last trip was BalloonTripMinutes ago.
+    -- too (measured 2.7M pollen/s on a 48-bee hive, so 600M takes about four minutes). Only with
+    -- BalloonSeparateTrips does it also fly home for the balloon alone, when it holds more than
+    -- BalloonTripBags bags of pollen and the last trip was BalloonTripMinutes ago.
     DeflateBalloon = true,
     BalloonMaxSeconds = 360,
     BalloonTripBags = 2,
     BalloonTripMinutes = 15,
+    -- Extra trips to the hive only to deflate a big balloon (off: deflate only with a full bag)
+    BalloonSeparateTrips = false,
     -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
     -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
     AntChallengeEveryMinutes = 120,
@@ -2058,7 +2060,8 @@ local function getBalloonPollen(maxAge)
 end
 
 local function balloonTripDue()
-    if not CONFIG.DeflateBalloon then return false end
+    -- Off by default: the balloon is deflated only on a normal trip with a full backpack
+    if not CONFIG.DeflateBalloon or not CONFIG.BalloonSeparateTrips then return false end
     if os.clock() - lastBalloonTrip < CONFIG.BalloonTripMinutes * 60 then return false end
     local cap = tonumber(state.assessment.capacity) or 0
     return cap > 0 and getBalloonPollen() > cap * CONFIG.BalloonTripBags
