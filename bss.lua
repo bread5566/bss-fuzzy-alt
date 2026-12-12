@@ -3618,6 +3618,52 @@ local function checkMustLeaveField(fieldName, threats, hum)
     return nil
 end
 
+-- Drops (mob loot, planter harvest) land as a burst of new tokens where the mob died or the
+-- planter stood. Picking "the nearest token on the field" took the bees' ability tokens and left
+-- the drop behind, so: snapshot the tokens before, then teleport onto each new one within
+-- `radius` of `center` until none are left (a short grace for late ones) or `maxSec` pass.
+local collectDrops
+local function snapshotTokens()
+    local seen = setmetatable({}, { __mode = "k" })
+    local tokens = workspace:FindFirstChild("Collectibles")
+    for _, t in ipairs(tokens and instanceChildren(tokens) or {}) do seen[t] = true end
+    return seen
+end
+
+collectDrops = function(center, radius, maxSec, before)
+    local tEnd = os.clock() + (maxSec or 8)
+    local tries = setmetatable({}, { __mode = "k" })
+    local emptySince = nil
+    local got = 0
+    while os.clock() < tEnd and state.running and state.alive do
+        local _, root = getCharacter()
+        if not root then break end
+        local tokens = workspace:FindFirstChild("Collectibles")
+        local best, bestD = nil, math.huge
+        for _, t in ipairs(tokens and instanceChildren(tokens) or {}) do
+            if t:IsA("BasePart") and not (before and before[t]) and t.Transparency < 0.5 and (tries[t] or 0) < 3 then
+                local fromCenter = Vector3.new(t.Position.X - center.X, 0, t.Position.Z - center.Z).Magnitude
+                if fromCenter <= radius then
+                    local d = (t.Position - root.Position).Magnitude
+                    if d < bestD then best, bestD = t, d end
+                end
+            end
+        end
+        if not best then
+            emptySince = emptySince or os.clock()
+            if os.clock() - emptySince > 1.5 then break end
+            task.wait(0.2)
+        else
+            emptySince = nil
+            tries[best] = (tries[best] or 0) + 1
+            if tries[best] == 1 then got += 1 end
+            teleportTo(CFrame.new(best.Position + Vector3.new(0, 1, 0)))
+            task.wait(0.2)
+        end
+    end
+    return got
+end
+
 local function huntMobQuestStep(mobTarget)
     local fieldPart = getFieldPart(mobTarget.fieldName)
     if not fieldPart then return end
@@ -3633,6 +3679,8 @@ local function huntMobQuestStep(mobTarget)
     local patrolAngle = 0
     local sawThreat = false
     local clearSince = nil
+    local tokensBefore = snapshotTokens()
+    local lastMobPos = nil
 
     while state.alive and state.running do
         local elapsed = os.clock() - startAt
@@ -3658,6 +3706,7 @@ local function huntMobQuestStep(mobTarget)
             clearSince = nil
             local dangerous = hasDangerousThreat(threats, state.assessment.beeCount)
             local nt = threats[1]
+            lastMobPos = nt.pos
             local hopping, hopFrom = hopDodgeStep(r, fieldPart, threats)
             if hopping then
                 state.status = string.format("Прыжок над атакой (%s)", mobTarget.fieldName)
@@ -3688,23 +3737,8 @@ local function huntMobQuestStep(mobTarget)
                     -- Собираем лут с убитых мобов перед улетом
                     state.status = "Сбор лута: " .. mobTarget.fieldName
                     state.reason = "Собираем дроп с убитых мобов перед улётом"
-                    task.wait(0.35)
-                    local lootEnd = os.clock() + 3.5
-                    local lootIgnored = {}
-                    while state.alive and state.running and os.clock() < lootEnd do
-                        local _, lr, lh = getCharacter()
-                        if not lr or not lh then break end
-                        local lnow = os.clock()
-                        tryTeleportRareTokens(fieldPart, lootIgnored, lnow)
-                        local tok = findNearestToken(fieldPart, lootIgnored, nil)
-                        if not tok then break end
-                        lh:MoveTo(Vector3.new(tok.Position.X, math.min(tok.Position.Y, fieldCF.Position.Y + 4), tok.Position.Z))
-                        local fd = (Vector3.new(tok.Position.X, 0, tok.Position.Z) - Vector3.new(lr.Position.X, 0, lr.Position.Z)).Magnitude
-                        if fd <= 5.5 then
-                            lootIgnored[tok] = lnow + 12
-                        end
-                        RunService.Heartbeat:Wait()
-                    end
+                    task.wait(0.6)
+                    collectDrops(lastMobPos or fieldCF.Position, 40, 8, tokensBefore)
                     break
                 end
             elseif elapsed >= 4.5 then
@@ -3944,12 +3978,16 @@ do
                     -- Checked by the planter coming back into the inventory (and the model going),
                     -- not by the model alone
                     local before = invCount(rec.name)
+                    local tokensBefore = snapshotTokens()
                     pressKeyE()
                     task.wait(3)
                     local after = invCount(rec.name)
                     if (before and after and after > before) or not planterModelNear(rec.name, pos, 15) then
                         table.remove(records, i)
                         save()
+                        -- The harvest scatters its tokens around the planter: pick them up
+                        state.status = "Плантер: сбор наград " .. rec.name
+                        collectDrops(pos, 35, 12, tokensBefore)
                     else
                         rec.readyAt = now + 60 -- the press did not take: try again in a minute
                         save()
