@@ -115,8 +115,9 @@ local CONFIG = {
     -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
     -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
     AntChallengeEveryMinutes = 120,
-    -- King Beetle, Tunnel Bear and Coconut Crab when their timers are ready and the hive is big
-    -- enough for each (Commando Chick and Stump Snail are left alone on purpose)
+    -- King Beetle and Tunnel Bear when their timers are ready and the hive's average bee level is
+    -- at least the boss's level + 2 (Commando Chick and Stump Snail are left alone on purpose;
+    -- Coconut Crab is off)
     FarmBosses = true,
 }
 
@@ -179,18 +180,18 @@ local SAFE_STARTER_CODES = {
 
 -- Приоритет квестовых NPC по фазам
 local QUEST_NPC_PRIORITY = {
-    { name = "Mother Bear",  minBees = 0,  note = "Star Egg #10, Star Treat #14" },
-    { name = "Black Bear",   minBees = 0,  note = "Silver #6, Gold #15, Diamond #35, Mythic #75" },
-    { name = "Panda Bear",   minBees = 0,  note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
-    { name = "Science Bear", minBees = 0,  note = "+5% Convert/квест, Translators #21/#26/#31" },
-    { name = "Dapper Bear",  minBees = 10, note = "Diamond Egg #10, Beequip Case, Mythic #15" },
-    { name = "Brown Bear",   minBees = 0,  note = "Diamond Egg #75, Mythic #100" },
-    { name = "Onett",        minBees = 30, note = "Star Journey #1-5 -> Star Treat" },
-    { name = "Spirit Bear",  minBees = 35, note = "Spirit Petals #10/#20/#30" },
-    { name = "Polar Bear",   minBees = 15, note = "Минимальный приоритет" },
+    { name = "Mother Bear",   note = "Star Egg #10, Star Treat #14" },
+    { name = "Black Bear",    note = "Silver #6, Gold #15, Diamond #35, Mythic #75" },
+    { name = "Panda Bear",    note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
+    { name = "Science Bear",  note = "+5% Convert/квест, Translators #21/#26/#31" },
+    { name = "Dapper Bear",  note = "Diamond Egg #10, Beequip Case, Mythic #15" },
+    { name = "Brown Bear",    note = "Diamond Egg #75, Mythic #100" },
+    { name = "Onett",        note = "Star Journey #1-5 -> Star Treat" },
+    { name = "Spirit Bear",  note = "Spirit Petals #10/#20/#30" },
+    { name = "Polar Bear",   note = "Минимальный приоритет" },
     -- Pool quests need the bee translated first (flag RileyBeeTranslated / BuckoBeeTranslated)
-    { name = "Riley Bee",    minBees = 25, note = "Red endgame: repeatable red pollen quests" },
-    { name = "Bucko Bee",    minBees = 25, note = "Blue endgame: repeatable blue pollen quests" },
+    { name = "Riley Bee",    note = "Red endgame: repeatable red pollen quests" },
+    { name = "Bucko Bee",    note = "Blue endgame: repeatable blue pollen quests" },
 }
 
 --------------------------------------------------------------------------------
@@ -3933,19 +3934,38 @@ end
 local runBosses
 do
     local BOSSES = {
-        { spawner = "King Beetle Cave", name = "King Beetle",    minBees = 25, radius = 28, maxSec = 180 },
+        { spawner = "King Beetle Cave", name = "King Beetle",    radius = 28, maxSec = 180 },
         -- Its lair is a corridor 690 x 32 studs: circling walked into the walls and the bear killed
         -- the player at full health, so it is kept at a distance along the corridor instead
-        { spawner = "TunnelBear",       name = "Tunnel Bear",    minBees = 25, radius = 50, maxSec = 180, corridor = true },
+        { spawner = "TunnelBear",       name = "Tunnel Bear",    radius = 50, maxSec = 180, corridor = true },
         -- Fought from the field, in front of it only: its territory centre is in the shop, 12 studs
         -- in front took 100 -> 19 in one claw, the field centre 100 -> 29 in a second from
         -- coconuts. Each coconut is marked by a Spotlight part ~0.2 s before it lands.
         -- Off until its coconut marks can be read: four fights on the main account (48 bees) all
         -- ended with the player dead within 20 s and the crab at 245K+ of 250K
-        { spawner = "CoconutCrab",      name = "Coconut Crab",   minBees = 40, radius = 50, maxSec = 600, front = true, off = true },
+        { spawner = "CoconutCrab",      name = "Coconut Crab",   radius = 50, maxSec = 600, front = true, off = true },
     }
     local retryAt = {}
     local lastCheck = 0
+
+    -- Average level of the bees in the hive (stats.Honeycomb[x][y].Lvl)
+    local function avgBeeLevel()
+        local stats = getClientStats()
+        local comb = stats and stats.Honeycomb
+        if type(comb) ~= "table" then return nil end
+        local sum, n = 0, 0
+        for _, col in pairs(comb) do
+            if type(col) == "table" then
+                for _, cell in pairs(col) do
+                    if type(cell) == "table" and tonumber(cell.Lvl) then
+                        sum += tonumber(cell.Lvl)
+                        n += 1
+                    end
+                end
+            end
+        end
+        return n > 0 and sum / n or nil
+    end
 
     local function spawnerReady(sp)
         local lbl = sp:FindFirstChild("TimerLabel", true)
@@ -4187,10 +4207,14 @@ do
         lastCheck = os.clock()
         local spawners = workspace:FindFirstChild("MonsterSpawners")
         if not spawners then return false end
-        local bees = state.assessment.beeCount or 0
+        -- Fought only when the hive's average bee level is at least the boss's level + 2
+        -- (MonsterLevel on the spawner: King Beetle 7, Tunnel Bear 9, Coconut Crab 12)
+        local avg = avgBeeLevel()
         for _, b in ipairs(BOSSES) do
             local sp = spawners:FindFirstChild(b.spawner)
-            if sp and not b.off and bees >= b.minBees and os.clock() >= (retryAt[b.name] or 0) and spawnerReady(sp) then
+            local lvlObj = sp and sp:FindFirstChild("MonsterLevel")
+            local bossLvl = lvlObj and lvlObj:IsA("ValueBase") and tonumber(lvlObj.Value)
+            if sp and not b.off and bossLvl and avg and avg >= bossLvl + 2 and os.clock() >= (retryAt[b.name] or 0) and spawnerReady(sp) then
                 local killed = fight(b, sp)
                 -- Not killed (no spawn, timed out, died): leave it for 15 min
                 retryAt[b.name] = os.clock() + (killed and 120 or 900)
