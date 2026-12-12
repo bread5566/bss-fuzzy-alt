@@ -180,18 +180,18 @@ local SAFE_STARTER_CODES = {
 
 -- Приоритет квестовых NPC по фазам
 local QUEST_NPC_PRIORITY = {
-    { name = "Mother Bear",   note = "Star Egg #10, Star Treat #14" },
-    { name = "Black Bear",    note = "Silver #6, Gold #15, Diamond #35, Mythic #75" },
-    { name = "Panda Bear",    note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
-    { name = "Science Bear",  note = "+5% Convert/квест, Translators #21/#26/#31" },
-    { name = "Dapper Bear",  note = "Diamond Egg #10, Beequip Case, Mythic #15" },
-    { name = "Brown Bear",    note = "Diamond Egg #75, Mythic #100" },
-    { name = "Onett",        note = "Star Journey #1-5 -> Star Treat" },
-    { name = "Spirit Bear",  note = "Spirit Petals #10/#20/#30" },
-    { name = "Polar Bear",   note = "Минимальный приоритет" },
+    { name = "Mother Bear",   minBees = 0, note = "Star Egg #10, Star Treat #14" },
+    { name = "Black Bear",    minBees = 0, note = "Silver #6, Gold #15, Diamond #35, Mythic #75" },
+    { name = "Panda Bear",    minBees = 0, note = "Silver #8, Gold #12, Diamond #17, Star Egg #22, Star Treat #27" },
+    { name = "Science Bear",  minBees = 0, note = "+5% Convert/квест, Translators #21/#26/#31" },
+    { name = "Dapper Bear",  minBees = 10, note = "Diamond Egg #10, Beequip Case, Mythic #15" },
+    { name = "Brown Bear",    minBees = 0, note = "Diamond Egg #75, Mythic #100" },
+    { name = "Onett",        minBees = 30, note = "Star Journey #1-5 -> Star Treat" },
+    { name = "Spirit Bear",  minBees = 35, note = "Spirit Petals #10/#20/#30" },
+    { name = "Polar Bear",   minBees = 15, note = "Минимальный приоритет" },
     -- Pool quests need the bee translated first (flag RileyBeeTranslated / BuckoBeeTranslated)
-    { name = "Riley Bee",    note = "Red endgame: repeatable red pollen quests" },
-    { name = "Bucko Bee",    note = "Blue endgame: repeatable blue pollen quests" },
+    { name = "Riley Bee",    minBees = 25, note = "Red endgame: repeatable red pollen quests" },
+    { name = "Bucko Bee",    minBees = 25, note = "Blue endgame: repeatable blue pollen quests" },
 }
 
 --------------------------------------------------------------------------------
