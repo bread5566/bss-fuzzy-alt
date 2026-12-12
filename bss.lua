@@ -115,6 +115,9 @@ local CONFIG = {
     -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
     -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
     AntChallengeEveryMinutes = 120,
+    -- Endgame: hunt Rhino Beetles/Mantises for blueberries and Ladybugs/Scorpions for strawberries
+    -- while the blender's stock of that berry is below this (0 = never)
+    BerryFromMobsBelow = 500,
     -- King Beetle and Tunnel Bear when their timers are ready and the hive's average bee level is
     -- at least the boss's level + 2 (Commando Chick and Stump Snail are left alone on purpose;
     -- Coconut Crab is off)
@@ -936,8 +939,10 @@ do
     -- finished goal item plus this share, so shared ingredients (Royal Jelly, Enzymes, Red Extract)
     -- are not all sunk into one item while another one still sits at zero.
     local CRAFT_BALANCE_STEP = 0.10
-    -- Small orders, so the blender keeps switching to whatever is furthest behind (5 min per unit)
-    local CRAFT_MAX_UNITS = 6
+    -- Orders of up to 50 (5 min per unit). An ingredient made for another recipe (Glitter for Star
+    -- Jelly, Star Jelly for Super Smoothie) is made in a full batch of whatever the stock allows,
+    -- not just the few the next order needs, so the blender is not refilled every few minutes.
+    local CRAFT_MAX_UNITS = 50
 
     local blenderRecipesMod = nil
     local recipeCache = {}
@@ -1002,6 +1007,9 @@ do
         if craftSkipUntil[item] and os.clock() < craftSkipUntil[item] then return nil end
         local can = craftableNow(stats, item)
         if can > 0 then
+            if depth > 0 then
+                return item, math.max(1, math.min(can, CRAFT_MAX_UNITS))
+            end
             return item, math.max(1, math.min(want, can, CRAFT_MAX_UNITS))
         end
         -- Not enough of some ingredient: craft that one first, the hardest-to-get first
@@ -1284,6 +1292,27 @@ local function assessAccount()
     a.feedTargets = feedTargets
     a.hiveColor = detectHiveColor()
     a.endgame = beeCount >= CONFIG.EndgameBees
+    -- Blender berries from mobs: Rhino Beetles and Mantises drop blueberries, Ladybugs and
+    -- Scorpions strawberries. When the stock is below BerryFromMobsBelow, those mobs are hunted
+    -- like a mob quest (same spawner timers and field rules), after the real mob quests.
+    if a.endgame and CONFIG.BerryFromMobsBelow and CONFIG.BerryFromMobsBelow > 0 then
+        local st = getClientStats()
+        local eggs = st and type(st.Eggs) == "table" and st.Eggs or {}
+        local need = {}
+        for item, mobs in pairs({ Blueberry = { "Rhino Beetle", "Mantis" }, Strawberry = { "Ladybug", "Scorpion" } }) do
+            local have = tonumber(eggs[item]) or 0
+            if have < CONFIG.BerryFromMobsBelow then
+                table.insert(need, string.format("%s %d", item, have))
+                for _, mob in ipairs(mobs) do
+                    table.insert(mobQuestTargets, {
+                        npc = "Блендер", questName = "Ягоды: " .. item, monsterType = mob,
+                        repeatable = false, amount = CONFIG.BerryFromMobsBelow, current = have, berries = true,
+                    })
+                end
+            end
+        end
+        a.berryNeed = table.concat(need, ", ")
+    end
     a.questSummary = #activeQuests > 0
         and string.format("%d активн. (%s)", #activeQuests, activeQuests[1])
         or "Нет активных квестов"
@@ -3411,6 +3440,7 @@ local function findReadyMobQuestTarget()
     end
     -- Main bears first, then the quest with the fewest kills left
     table.sort(mobTargets, function(a, b)
+        if (a.berries == true) ~= (b.berries == true) then return not a.berries end
         local ma = NPC_PRIORITY_MULT[a.npc] or 1.0
         local mb = NPC_PRIORITY_MULT[b.npc] or 1.0
         if ma ~= mb then return ma > mb end
