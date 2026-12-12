@@ -115,6 +115,9 @@ local CONFIG = {
     -- Ant Challenge for ant quest tasks at most this often (0 = never). Each run costs an Ant
     -- Pass and usually ends with the player dead; the free dispenser gives one every 2 hours.
     AntChallengeEveryMinutes = 120,
+    -- King Beetle, Tunnel Bear and Coconut Crab when their timers are ready and the hive is big
+    -- enough for each (Commando Chick and Stump Snail are left alone on purpose)
+    FarmBosses = true,
 }
 
 local function isIgnoredQuestNpc(npc)
@@ -3922,6 +3925,286 @@ do
     end
 end
 
+-- Bosses on their respawn timers. A spawner whose TimerLabel is hidden is ready (shown, it
+-- counts down). Standing in the boss's territory spawns it. Seen on the main account (48 bees):
+-- King Beetle, 2500 HP, died in 22 s with the player standing still, health down to 78. Standing
+-- still is not safe against the harder ones, so the player circles the boss at a distance and
+-- widens the circle when hurt, then picks up the loot where it died.
+local runBosses
+do
+    local BOSSES = {
+        { spawner = "King Beetle Cave", name = "King Beetle",    minBees = 25, radius = 28, maxSec = 180 },
+        -- Its lair is a corridor 690 x 32 studs: circling walked into the walls and the bear killed
+        -- the player at full health, so it is kept at a distance along the corridor instead
+        { spawner = "TunnelBear",       name = "Tunnel Bear",    minBees = 25, radius = 50, maxSec = 180, corridor = true },
+        -- Fought from the field, in front of it only: its territory centre is in the shop, 12 studs
+        -- in front took 100 -> 19 in one claw, the field centre 100 -> 29 in a second from
+        -- coconuts. Each coconut is marked by a Spotlight part ~0.2 s before it lands.
+        -- Off until its coconut marks can be read: four fights on the main account (48 bees) all
+        -- ended with the player dead within 20 s and the crab at 245K+ of 250K
+        { spawner = "CoconutCrab",      name = "Coconut Crab",   minBees = 40, radius = 50, maxSec = 600, front = true, off = true },
+    }
+    local retryAt = {}
+    local lastCheck = 0
+
+    local function spawnerReady(sp)
+        local lbl = sp:FindFirstChild("TimerLabel", true)
+        local gui = sp:FindFirstChild("TimerGui", true)
+        if not lbl then return false end
+        return not (lbl.Visible and (not gui or gui.Enabled))
+    end
+
+    local function findBoss(name, near)
+        local monsters = workspace:FindFirstChild("Monsters")
+        local best, bestD = nil, 250
+        for _, m in ipairs(monsters and instanceChildren(monsters) or {}) do
+            if m:IsA("Model") and string.sub(m.Name, 1, #name) == name then
+                local ok, pv = pcall(function() return m:GetPivot().Position end)
+                if ok then
+                    local d = (pv - near).Magnitude
+                    if d < bestD then best, bestD = m, d end
+                end
+            end
+        end
+        return best
+    end
+
+    local function territoryCenter(sp, b)
+        local zone = sp:FindFirstChild("Zone")
+        local zfp = zone and zone:IsA("StringValue") and getFieldPart(zone.Value)
+        if b and b.front and zfp then return zfp.Position + Vector3.new(0, 3, 0) end
+        local terr = sp:FindFirstChild("Territory")
+        local t = terr and terr:IsA("ObjectValue") and terr.Value
+        if t and t:IsA("BasePart") then return t.Position end
+        local zone = sp:FindFirstChild("Zone")
+        local fp = zone and zone:IsA("StringValue") and getFieldPart(zone.Value)
+        if fp then return fp.Position + Vector3.new(0, 3, 0) end
+        return sp:IsA("BasePart") and sp.Position or nil
+    end
+
+    local function fight(b, sp)
+        local center = territoryCenter(sp, b)
+        if not center then return false end
+        state.status = "Босс: " .. b.name
+        state.reason = "Таймер босса готов, идём в его логово"
+        teleportTo(CFrame.new(center + Vector3.new(0, 3, 0)))
+        local t0 = os.clock()
+        local boss
+        while os.clock() - t0 < 20 and state.running do
+            boss = findBoss(b.name, center)
+            if boss then break end
+            task.wait(0.5)
+        end
+        if not boss then return false end
+        local angle, lastPos = 0, nil
+        local lastHp, strafeDir = nil, 1
+        state.crabLog = {}
+        local lastT = os.clock()
+        while state.running and state.alive and boss.Parent and os.clock() - t0 < b.maxSec do
+            local _, root, hum = getCharacter()
+            if not root or not hum or hum.Health <= 0 then break end
+            if hum.WalkSpeed ~= CONFIG.FieldWalkSpeed then hum.WalkSpeed = CONFIG.FieldWalkSpeed end
+            local ok, bpos = pcall(function() return boss:GetPivot().Position end)
+            if not ok then break end
+            lastPos = bpos
+            local bh = boss:FindFirstChildOfClass("Humanoid")
+            if bh and bh.Health <= 0 then break end
+            local hurt = hum.MaxHealth > 0 and hum.Health / hum.MaxHealth < 0.5
+            local radius = hurt and b.radius * 1.6 or b.radius
+            if b.front then
+                -- Measured: standing still anywhere on the field was hit ~4.8 s after arriving, two
+                -- coconuts of 36 each even 62 studs away; strafing sideways along the far edge in
+                -- front of it took no hit in 14 s. So: the far edge of the field, in front (the
+                -- crab's LookVector is 90 degrees off its claws, so the front is taken as the
+                -- direction from the crab into the field), running side to side without stopping.
+                -- Never behind it.
+                local zone = sp:FindFirstChild("Zone")
+                local fpz = zone and getFieldPart(zone.Value)
+                if fpz then
+                    local toField = Vector3.new(fpz.Position.X - bpos.X, 0, fpz.Position.Z - bpos.Z)
+                    local front = toField.Magnitude > 1 and toField.Unit or Vector3.new(0, 0, -1)
+                    local relFront = fpz.CFrame:VectorToObjectSpace(front)
+                    -- Pick the field axis closest to "front" and stand 6 studs in from that edge
+                    local useX = math.abs(relFront.X) > math.abs(relFront.Z)
+                    local depth = useX and (fpz.Size.X * 0.5 - 6) * (relFront.X >= 0 and 1 or -1)
+                        or (fpz.Size.Z * 0.5 - 6) * (relFront.Z >= 0 and 1 or -1)
+                    local width = (useX and fpz.Size.Z or fpz.Size.X) * 0.5 - 8
+                    local span = math.min(40, width)
+                    local myRel = fpz.CFrame:PointToObjectSpace(root.Position)
+                    local myLat = useX and myRel.Z or myRel.X
+                    local dodging = false
+                    if math.abs(myLat - strafeDir * span) < 4 then strafeDir = -strafeDir end
+                    -- Its attacks are telegraphed ~0.8 s ahead by zero-thickness Parts in Particles
+                    -- (0 x 0 x 27..68, white for the claw sweep across the field, red for coconuts),
+                    -- a line from the crab towards where it will land. Seen: hits 0.8 s after a
+                    -- 68-stud line reached the player. Step across any line passing within 10 studs.
+                    local particles = workspace:FindFirstChild("Particles")
+                    for _, x in ipairs(particles and instanceChildren(particles) or {}) do
+                        if x:IsA("BasePart") and x.Size.X < 0.6 and x.Size.Y < 0.6 and x.Size.Z > 5 then
+                            local cf = x.CFrame
+                            local half = x.Size.Z * 0.5
+                            local rel = cf:PointToObjectSpace(root.Position)
+                            local along = math.clamp(rel.Z, -half, half)
+                            local nearest = cf:PointToWorldSpace(Vector3.new(0, 0, along))
+                            local off = Vector3.new(root.Position.X - nearest.X, 0, root.Position.Z - nearest.Z)
+                            if off.Magnitude < 10 then
+                                local xr = fpz.CFrame:PointToObjectSpace(nearest)
+                                local xLat = useX and xr.Z or xr.X
+                                strafeDir = (myLat >= xLat) and 1 or -1
+                                dodging = true
+                            end
+                        elseif x.Name == "Spotlight" and x:IsA("BasePart") then
+                            local xr = fpz.CFrame:PointToObjectSpace(x.Position)
+                            local xLat = useX and xr.Z or xr.X
+                            if math.abs(xLat - myLat) < x.Size.X * 0.5 + 8 then
+                                strafeDir = (myLat >= xLat) and 1 or -1
+                            end
+                        end
+                    end
+                    -- Dodging: a short hop across the line rather than the whole run to the far side
+                    local latGoal = dodging and math.clamp(myLat + strafeDir * 22, -span, span) or strafeDir * span
+                    local goalRel = useX and Vector3.new(depth, 0, latGoal) or Vector3.new(latGoal, 0, depth)
+                    local goal = fpz.CFrame:PointToWorldSpace(goalRel)
+                    goal = Vector3.new(goal.X, root.Position.Y, goal.Z)
+                    local behind = Vector3.new(root.Position.X - bpos.X, 0, root.Position.Z - bpos.Z):Dot(front) < 0
+                    if behind or not isPointInField(root.Position, fpz) then
+                        teleportTo(CFrame.new(goal + Vector3.new(0, 3, 0)))
+                    else
+                        hum:MoveTo(goal)
+                    end
+                end
+                state.status = "Босс: " .. b.name
+                state.reason = string.format("HP босса %s, у нас %d%%", bh and formatNumber(math.floor(bh.Health)) or "?",
+                    hum.MaxHealth > 0 and math.floor(hum.Health / hum.MaxHealth * 100) or 0)
+                if lastHp and hum.Health < lastHp - 4 then
+                    state.crabLog = state.crabLog or {}
+                    table.insert(state.crabLog, string.format("%.1f HIT %.0f->%.0f", os.clock() - t0, lastHp, hum.Health))
+                end
+                lastHp = hum.Health
+                task.wait(0.05)
+                continue
+            end
+            local terrObj = sp:FindFirstChild("Territory")
+            local terr = terrObj and terrObj:IsA("ObjectValue") and terrObj.Value
+            if b.corridor and terr and terr:IsA("BasePart") then
+                -- Along the corridor's long axis (X of the part): stay `radius` from the bear on the
+                -- side with more room; when it gets within 30, teleport to the other side of it
+                local half = terr.Size.X * 0.5 - 8
+                local bx = terr.CFrame:PointToObjectSpace(bpos).X
+                local my = terr.CFrame:PointToObjectSpace(root.Position)
+                local side = (my.X >= bx) and 1 or -1
+                if math.abs(bx + side * radius) > half then side = -side end
+                local gx = math.clamp(bx + side * radius, -half, half)
+                local goal = terr.CFrame:PointToWorldSpace(Vector3.new(gx, my.Y, 0))
+                if math.abs(my.X - bx) < 30 or math.abs(my.Z) > terr.Size.Z * 0.5 then
+                    teleportTo(CFrame.new(goal + Vector3.new(0, 2, 0)))
+                else
+                    hum:MoveTo(goal)
+                end
+                state.status = "Босс: " .. b.name
+                state.reason = string.format("HP босса %s, у нас %d%%", bh and formatNumber(math.floor(bh.Health)) or "?",
+                    hum.MaxHealth > 0 and math.floor(hum.Health / hum.MaxHealth * 100) or 0)
+                task.wait(0.1)
+                continue
+            end
+            local now = os.clock()
+            local dt = now - lastT
+            lastT = now
+            -- Walk round the boss: a charge or a lunge aimed at where the player stood misses
+            angle += dt * (CONFIG.FieldWalkSpeed / radius)
+            local goal = Vector3.new(bpos.X + math.cos(angle) * radius, root.Position.Y, bpos.Z + math.sin(angle) * radius)
+            -- Too far (thrown off or the boss moved): teleport back to the circle
+            if (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(bpos.X, 0, bpos.Z)).Magnitude > radius * 2.5 then
+                teleportTo(CFrame.new(goal + Vector3.new(0, 3, 0)))
+            else
+                hum:MoveTo(goal)
+            end
+            state.status = "Босс: " .. b.name
+            state.reason = string.format("HP босса %s, у нас %d%%", bh and formatNumber(math.floor(bh.Health)) or "?",
+                hum.MaxHealth > 0 and math.floor(hum.Health / hum.MaxHealth * 100) or 0)
+            task.wait(0.1)
+        end
+        -- A boss also vanishes when the player dies or leaves, so only the spawner's timer
+        -- showing up again counts as a kill (seen: the crab "killed" while the player nearly died)
+        local killed = false
+        if not boss.Parent or (boss:FindFirstChildOfClass("Humanoid") and boss:FindFirstChildOfClass("Humanoid").Health <= 0) then
+            local tk = os.clock()
+            while os.clock() - tk < 5 and not killed do
+                killed = not spawnerReady(sp)
+                if not killed then task.wait(0.5) end
+            end
+        end
+        if killed and lastPos then
+            -- Loot falls where it died, or along the lair (Tunnel Bear drops a line of tokens down
+            -- the corridor; a 70-stud radius around the body left most of it behind). Search the
+            -- whole territory, revisit a token that is still there, until none are left or 30 s.
+            state.status = "Босс: " .. b.name .. " — лут"
+            state.reason = "Собираем дроп босса"
+            task.wait(1.5)
+            local terrObj = sp:FindFirstChild("Territory")
+            local terr = terrObj and terrObj:IsA("ObjectValue") and terrObj.Value
+            local function inLair(pos)
+                if (pos - lastPos).Magnitude < 90 then return true end
+                if terr and terr:IsA("BasePart") then
+                    local rel = terr.CFrame:PointToObjectSpace(pos)
+                    return math.abs(rel.X) <= terr.Size.X * 0.5 + 10 and math.abs(rel.Z) <= terr.Size.Z * 0.5 + 10
+                        and math.abs(rel.Y) <= terr.Size.Y * 0.5 + 15
+                end
+                return false
+            end
+            local tEnd = os.clock() + 30
+            local tries = {}
+            local emptySince = nil
+            while os.clock() < tEnd and state.running do
+                local _, root = getCharacter()
+                if not root then break end
+                local tokens = workspace:FindFirstChild("Collectibles")
+                local best, bestD = nil, math.huge
+                for _, t in ipairs(tokens and instanceChildren(tokens) or {}) do
+                    if t:IsA("BasePart") and t.Transparency < 0.3 and (tries[t] or 0) < 4 and inLair(t.Position) then
+                        local d = (t.Position - root.Position).Magnitude
+                        if d < bestD then best, bestD = t, d end
+                    end
+                end
+                if not best then
+                    -- Tokens of a line drop keep landing for a moment after the kill
+                    emptySince = emptySince or os.clock()
+                    if os.clock() - emptySince > 3 then break end
+                    task.wait(0.3)
+                else
+                    emptySince = nil
+                    tries[best] = (tries[best] or 0) + 1
+                    teleportTo(CFrame.new(best.Position + Vector3.new(0, 1, 0)))
+                    task.wait(0.25)
+                end
+            end
+        end
+        return killed
+    end
+
+    runBosses = function()
+        if not CONFIG.FarmBosses or os.clock() - lastCheck < 60 then return false end
+        lastCheck = os.clock()
+        local spawners = workspace:FindFirstChild("MonsterSpawners")
+        if not spawners then return false end
+        local bees = state.assessment.beeCount or 0
+        for _, b in ipairs(BOSSES) do
+            local sp = spawners:FindFirstChild(b.spawner)
+            if sp and not b.off and bees >= b.minBees and os.clock() >= (retryAt[b.name] or 0) and spawnerReady(sp) then
+                local killed = fight(b, sp)
+                -- Not killed (no spawn, timed out, died): leave it for 15 min
+                retryAt[b.name] = os.clock() + (killed and 120 or 900)
+                state.bossLog = state.bossLog or {}
+                table.insert(state.bossLog, string.format("%s %s %s", os.date("%H:%M"), b.name, killed and "убит" or "не убит"))
+                if #state.bossLog > 30 then table.remove(state.bossLog, 1) end
+                refreshStatsNow()
+                return true
+            end
+        end
+        return false
+    end
+end
+
 -- Ant Challenge for "Defeat N <...> Ants" quest tasks (Fire, Flying, Army and Giant Ants only
 -- live there). ToyEvent "Ant Challenge" at the toy uses one Ant Pass and moves the player onto
 -- Ant Field by itself; seen on the main account (48 bees), standing still for 60 s: 5 Fire Ants
@@ -4379,6 +4662,10 @@ local function farmFieldStep()
             -- bag: with instant conversion the bag of a big hive almost never fills
             if os.clock() - lastToyCheck >= 30 then
                 claimDispensersAndClock()
+            end
+            if runBosses() then
+                assessAccount()
+                break
             end
             if runAntChallenge() then
                 assessAccount()
