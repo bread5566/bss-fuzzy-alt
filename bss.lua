@@ -12,6 +12,16 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
 
 local player = Players.LocalPlayer
 
+-- Only in Bee Swarm Simulator. A bot loaded while the client sat in the Roblox menu (during a
+-- restart) kept running there next to the real one: it wrote "disconnected" into the heartbeat
+-- the watchdog reads and zeros into the web panel, every few seconds, for as long as the
+-- client lived.
+local BSS_PLACE_ID = 1537690962
+if game.PlaceId ~= BSS_PLACE_ID or not player then
+    warn("[BSS] not in Bee Swarm Simulator (PlaceId " .. tostring(game.PlaceId) .. "), bot not started")
+    return
+end
+
 -- Heartbeat for cordial-watchdog.sh: one line in bss_heartbeat_<UserId>.txt every 10 s, so the
 -- watchdog can tell a live game from a dropped connection without running code in the client
 -- (frequent external exec calls crashed the client inside the executor).
@@ -22,7 +32,7 @@ if writefile then
         local file = "bss_heartbeat_" .. tostring(player.UserId) .. ".txt"
         local memFile = "bss_memory_" .. tostring(player.UserId) .. ".txt"
         local memLog, tick = {}, 0
-        while _G.BSS_HeartbeatGen == gen do
+        while _G.BSS_HeartbeatGen == gen and player.Parent and game.PlaceId == BSS_PLACE_ID do
             local status = "ingame"
             pcall(function()
                 local nc = game:GetService("NetworkClient")
@@ -5572,7 +5582,7 @@ if writefile then (function()
     end
     task.spawn(function()
         local tick = 0
-        while _G.BSS_PanelGen == gen do
+        while _G.BSS_PanelGen == gen and player.Parent and game.PlaceId == BSS_PLACE_ID do
             local st = tostring(state.status or "")
             if st ~= lastStatus then
                 lastStatus = st
