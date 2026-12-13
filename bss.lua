@@ -3050,6 +3050,12 @@ end
 -- Bought only when every unlocked cell already has a bee; the new cell is then filled by autoBuyAndHatchBees.
 local HIVE_MAX_CELLS = 50
 local hiveSlotSkipUntil = 0
+-- Cheapest gear upgrade the bot wants and has the ingredients for (set by autoBuyEquipment).
+-- Gear comes before hive slots: the alt bought slots up to 32 bees while Golden Rake (20M) and
+-- Mondo Belt Bag (12.4M) sat unbought, because gear kept the next slot's price in reserve and
+-- every slot was bought first. Only gear up to GEAR_BEFORE_SLOT_MAX holds slots back.
+local gearWantCost = nil
+local GEAR_BEFORE_SLOT_MAX = 300000000
 
 -- Honey price of the next hive slot when the hive is full, else nil (also used as a reserve for gear)
 local function getHiveSlotNeed(stats)
@@ -3067,9 +3073,11 @@ local function autoBuyHiveSlot()
     local cost, unlocked = getHiveSlotNeed(stats)
     if not cost then return end
     local honey = tonumber(stats.Honey) or 0
-    if honey < cost then
-        state.reason = string.format("Улей полон (%d/%d) — копим на слот: %s / %s мёда",
-            unlocked, unlocked, formatNumber(honey), formatNumber(cost))
+    local reserve = gearWantCost or 0
+    if honey < cost + reserve then
+        state.reason = string.format("Улей полон (%d/%d) — копим на слот: %s / %s мёда%s",
+            unlocked, unlocked, formatNumber(honey), formatNumber(cost + reserve),
+            reserve > 0 and (" (сначала экипировка " .. formatNumber(reserve) .. ")") or "")
         return
     end
 
@@ -3204,10 +3212,11 @@ local function autoBuyEquipment()
     end
 
     -- Выбираем только 1 лучший доступный апгрейд в каждой группе строго выше текущего тира
-    -- A new bee comes before gear: with a full hive keep the next slot's price, with an empty cell
-    -- and no egg keep a Basic Egg's price (10M at 25 bees); gear only spends honey above that.
-    local slotReserve = getHiveSlotNeed(stats) or 0
-    if slotReserve == 0 then
+    -- An empty cell with no egg keeps a Basic Egg's price (10M at 25 bees); gear spends honey
+    -- above that. A full hive no longer holds gear back for the next slot: gear goes first
+    -- (see gearWantCost).
+    local slotReserve = 0
+    do
         local unlocked = tonumber(stats.UnlockedCells) or 0
         local _, beeCount = scanHive()
         local _, eggsHave = findInventoryItem(stats, "Basic")
@@ -3219,6 +3228,7 @@ local function autoBuyEquipment()
     local now = os.clock()
     local bestPerGroup = {}
     local priceOf = {}
+    local wantCost = nil
     for _, g in ipairs(GEAR_UPGRADES) do
         local cost, ingredients, src = getGearPrice(g)
         -- Every ingredient (Glue, Blue Extract, ...) must already be in the inventory
@@ -3232,6 +3242,13 @@ local function autoBuyEquipment()
         end
         priceOf[g.name] = { cost = cost, src = src }
         local skipUntil = gearSkipUntil[g.name]
+        if not owned[g.name] and g.tier > (curTier[g.group] or 0) and hasIngredients
+            and cost <= GEAR_BEFORE_SLOT_MAX
+            and (g.cat ~= "Sprinkler" or canPurchaseItem(g.name, "Sprinkler", stats))
+            and (not wantCost or cost < wantCost)
+        then
+            wantCost = cost
+        end
         if not owned[g.name]
             and (not skipUntil or now >= skipUntil)
             and g.tier > (curTier[g.group] or 0)
@@ -3245,6 +3262,8 @@ local function autoBuyEquipment()
             end
         end
     end
+
+    gearWantCost = wantCost
 
     local toBuy = {}
     for _, g in pairs(bestPerGroup) do
@@ -4862,8 +4881,8 @@ local function farmFieldStep()
         if (capacity > 0 and pollen >= capacity * CONFIG.BackpackFillThreshold) or balloonTripDue() then
             local convertStart = os.clock()
             convertPollenAtHive()
-            autoBuyHiveSlot()
             autoBuyEquipment()
+            autoBuyHiveSlot()
             autoBuyAndHatchBees()
             claimDispensersAndClock()
             feedBeesForQuests()
@@ -5443,8 +5462,8 @@ task.spawn(function()
                 end
                 if not beesCheckedAtStart then
                     beesCheckedAtStart = true
-                    autoBuyHiveSlot()
                     autoBuyEquipment()
+                    autoBuyHiveSlot()
                     autoBuyAndHatchBees()
                     claimDispensersAndClock()
                 end
