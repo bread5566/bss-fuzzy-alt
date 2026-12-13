@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BSS Bot Panel</title>
+<style>
+  :root {
+    --bg: #14120e; --card: #1f1b15; --card2: #29231b; --line: #3a3126;
+    --text: #f1e7d6; --dim: #a8987f; --honey: #f2b134; --honey2: #c98a12;
+    --ok: #6fcf6a; --bad: #e0614f; --blue: #5aa6e8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .upd { color: var(--dim); font-size: 12px; margin-left: auto; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 18px; padding: 18px; }
+  .acc { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .acc-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; background: var(--card2); }
+  .acc-head .name { font-size: 17px; font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; }
+  .dot.stale { background: var(--bad); }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--line); color: var(--dim); }
+  .tag.Red { background: #5a2018; color: #ffb3a6; } .tag.Blue { background: #183a5a; color: #a6d3ff; }
+  .tag.White { background: #44403a; color: #fff; }
+  .acc-head .meta { margin-left: auto; color: var(--dim); font-size: 12px; text-align: right; }
+  section { padding: 12px 16px; border-top: 1px solid var(--line); }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 8px; }
+  .honey-row { display: flex; align-items: center; gap: 14px; }
+  .honey-big { font-size: 28px; font-weight: 700; color: var(--honey); display: flex; align-items: center; gap: 8px; }
+  .hex { width: 22px; height: 24px; background: linear-gradient(var(--honey), var(--honey2));
+         clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); flex: none; }
+  .now { font-size: 15px; font-weight: 600; }
+  .why { color: var(--dim); }
+  .bar { height: 8px; background: #0e0c09; border-radius: 99px; overflow: hidden; margin-top: 4px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--honey2), var(--honey)); border-radius: 99px; }
+  .bar.blue > i { background: linear-gradient(90deg, #2e6fa8, var(--blue)); }
+  .bar.done > i { background: var(--ok); }
+  .row { display: flex; align-items: center; gap: 10px; margin: 7px 0; }
+  .row .lbl { flex: 1; min-width: 0; }
+  .row .lbl .top { display: flex; justify-content: space-between; gap: 8px; }
+  .row .lbl .top span:last-child { color: var(--dim); white-space: nowrap; }
+  .ico { width: 30px; height: 30px; object-fit: contain; flex: none; }
+  .ico.ph { background: var(--line); border-radius: 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+  .eq { display: flex; flex-wrap: wrap; gap: 6px; }
+  .eq span { background: var(--card2); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; font-size: 12px; }
+  .eq b { color: var(--dim); font-weight: 400; }
+  .q { opacity: 1; } .q.skip { opacity: .4; }
+  .ready { color: var(--ok); font-weight: 600; font-size: 11px; margin-left: 6px; }
+  .log { max-height: 240px; overflow: auto; font-size: 12px; }
+  .log div { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 3px 0; border-bottom: 1px solid #2a241c; }
+  .log .t { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .log .r { color: var(--dim); }
+  .inv { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 6px; }
+  .inv div { background: var(--card2); border-radius: 8px; padding: 6px 4px; text-align: center; font-size: 11px; }
+  .inv img, .inv .ph { width: 36px; height: 36px; display: block; margin: 0 auto 2px; }
+  .inv .c { font-weight: 600; } .inv .k { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  details summary { cursor: pointer; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+  .empty { color: var(--dim); font-style: italic; }
+  .err { padding: 40px; text-align: center; color: var(--dim); }
+</style>
+</head>
+<body>
+<header><div class="hex"></div><h1>BSS Bot Panel</h1><span class="upd" id="upd">loading…</span></header>
+<main id="main"></main>
+<script>
+const SUFFIX = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+function fmt(n) {
+  if (n == null || isNaN(n)) return "–";
+  for (const [v, s] of SUFFIX) if (Math.abs(n) >= v) { const x = (n / v).toFixed(n / v >= 100 ? 0 : 2); return (x.includes(".") ? x.replace(/\.?0+$/, "") : x) + s; }
+  return String(Math.round(n * 100) / 100);
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function pct(have, need) { return need > 0 ? Math.max(0, Math.min(100, have / need * 100)) : 0; }
+function bar(have, need, cls = "") {
+  const p = pct(have, need);
+  return `<div class="bar ${cls} ${p >= 100 ? "done" : ""}"><i style="width:${p}%"></i></div>`;
+}
+function icon(acc, key, cls = "ico") {
+  const id = acc.icons && acc.icons[key];
+  return id ? `<img class="${cls}" src="/icon/${id}" alt="" loading="lazy">` : `<span class="${cls} ph"></span>`;
+}
+function dur(s) {
+  if (s == null) return "–";
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+function clock(t) { return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+function niceKey(k) { return String(k).replace(/([a-z])([A-Z])/g, "$1 $2"); }
+
+function card(a) {
+  const stale = a.fileAge == null || a.fileAge > 30;
+  const eq = Object.entries(a.equipment || {}).map(([k, v]) => `<span><b>${esc(k)}:</b> ${esc(v)}</span>`).join("");
+  const saving = (a.saving || []).map(s => `
+    <div class="row"><div class="hex"></div><div class="lbl">
+      <div class="top"><span>${esc(s.label)}</span><span>${fmt(s.have)} / ${fmt(s.need)}</span></div>
+      ${bar(s.have, s.need)}</div></div>`).join("") || `<div class="empty">Nothing to save for</div>`;
+
+  const b = a.blender || {};
+  let blender = "";
+  if (b.order) {
+    const left = b.order.secondsLeft;
+    const done = b.order.total ? b.order.total - (left ?? b.order.total) : 0;
+    blender = `<div class="row">${icon(a, b.order.recipe)}<div class="lbl">
+      <div class="top"><span>${esc(niceKey(b.order.recipe))} ×${b.order.count}</span>
+      <span>${left === 0 ? "ready" : left == null ? "running" : dur(left) + " left"}</span></div>
+      ${bar(done, b.order.total || 1, "blue")}</div></div>`;
+  } else blender = `<div class="empty">Blender is idle</div>`;
+  if (b.note) blender += `<div class="why">${esc(b.note)}</div>`;
+
+  let goal = "";
+  if (b.goal) {
+    const g = b.goal;
+    goal = `<section><h2>${esc(g.name)}</h2>
+      <div class="grid2">
+        <div class="row"><div class="hex"></div><div class="lbl"><div class="top"><span>Honey</span><span>${fmt(g.honey)} / ${fmt(g.honeyNeed)}</span></div>${bar(g.honey, g.honeyNeed)}</div></div>
+        <div class="row"><span class="ico ph"></span><div class="lbl"><div class="top"><span>Riley Bee quests</span><span>${g.quests} / ${g.questsNeed}</span></div>${bar(g.quests, g.questsNeed)}</div></div>
+        ${g.items.map(it => `<div class="row">${icon(a, it.key)}<div class="lbl"><div class="top"><span>${esc(niceKey(it.key))}</span><span>${fmt(it.have)} / ${fmt(it.need)}</span></div>${bar(it.have, it.need)}</div></div>`).join("")}
+      </div></section>`;
+  }
+
+  const quests = (a.quests || []).slice().sort((x, y) => (x.skipped - y.skipped) || (y.ready - x.ready))
+    .map(q => `<div class="row q ${q.skipped ? "skip" : ""}"><div class="lbl">
+      <div class="top"><span>${esc(q.npc)} · ${esc(q.name)} — ${esc(q.mob ? "defeat " + q.what : q.what)}${q.ready ? '<span class="ready">READY</span>' : ""}</span>
+      <span>${fmt(q.have)} / ${fmt(q.need)}</span></div>${bar(q.have, q.need, q.mob ? "blue" : "")}</div></div>`).join("")
+    || `<div class="empty">No active quest tasks</div>`;
+
+  const log = (a.actions || []).map(x => `<div><span class="t">${clock(x.t)}</span><span>${esc(x.status)}<br><span class="r">${esc(x.reason)}</span></span></div>`).join("");
+  const inv = (a.inventory || []).map(it => `<div title="${esc(it.key)}">${icon(a, it.key, "")}<div class="c">${fmt(it.count)}</div><div class="k">${esc(niceKey(it.key))}</div></div>`).join("");
+  const cap = a.capacity || 0;
+
+  return `<div class="acc">
+    <div class="acc-head"><span class="dot ${stale ? "stale" : ""}" title="${stale ? "no update for " + dur(a.fileAge) : "live"}"></span>
+      <span class="name">${esc(a.name)}</span>
+      ${a.color ? `<span class="tag ${esc(a.color)}">${esc(a.color)}</span>` : ""}
+      ${a.endgame ? `<span class="tag">endgame</span>` : ""}
+      ${a.running ? "" : `<span class="tag" style="color:var(--bad)">paused</span>`}
+      <span class="meta">${a.bees ?? "–"} / ${a.cells ?? "–"} bees · avg level ${a.avgLevel ? a.avgLevel.toFixed(2) : "–"}<br>${stale ? "stale: " + dur(a.fileAge) : "updated " + dur(a.fileAge) + " ago"}</span>
+    </div>
+    <section><div class="honey-row"><div class="honey-big"><div class="hex"></div>${fmt(a.honey)}</div>
+      <div style="flex:1"><div class="top" style="display:flex;justify-content:space-between;color:var(--dim)"><span>Pollen</span><span>${fmt(a.pollen)} / ${fmt(cap)}</span></div>${bar(a.pollen, cap, "blue")}</div></div></section>
+    <section><h2>Doing now</h2><div class="now">${esc(a.status || "–")}</div><div class="why">${esc(a.reason || "")}</div>
+      ${a.nextGoal ? `<div class="why" style="margin-top:6px">Goal: ${esc(a.nextGoal)}</div>` : ""}</section>
+    <section><h2>Saving for</h2>${saving}</section>
+    <section><h2>Blender</h2>${blender}</section>
+    ${goal}
+    <section><h2>Equipment</h2><div class="eq">${eq || '<span class="empty">–</span>'}</div></section>
+    <section><h2>Quests</h2>${quests}</section>
+    <section><h2>Action log</h2><div class="log">${log || '<div class="empty">–</div>'}</div></section>
+    <section><details><summary>Inventory (${(a.inventory || []).length})</summary><div class="inv" style="margin-top:8px">${inv}</div></details></section>
+  </div>`;
+}
+
+const openInv = new Set();
+async function refresh() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    const list = await r.json();
+    document.querySelectorAll(".acc").forEach((el, i) => { const d = el.querySelector("details"); if (d) (d.open ? openInv.add(i) : openInv.delete(i)); });
+    list.sort((x, y) => (y.bees || 0) - (x.bees || 0));
+    const m = document.getElementById("main");
+    m.innerHTML = list.length ? list.map(card).join("") : `<div class="err">No bot state yet</div>`;
+    m.querySelectorAll(".acc").forEach((el, i) => { if (openInv.has(i)) el.querySelector("details").open = true; });
+    document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById("upd").textContent = "server not reachable";
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

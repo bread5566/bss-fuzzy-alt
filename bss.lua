@@ -937,7 +937,7 @@ end
 -- DARK SCYTHE GOAL AND BLENDER CRAFTING
 --------------------------------------------------------------------------------
 -- Kept in its own scope: the main chunk is at Luau's 200-local limit
-local manageBlender, darkScytheSummary
+local manageBlender, darkScytheSummary, blenderPanelInfo
 do
     -- Red endgame goal. Requirements read from the game (Collectors "Dark Scythe", Red HQ):
     -- 250 Riley Bee pool quests, 2.5T honey and the ingredients below.
@@ -1212,6 +1212,36 @@ do
             craftSkipUntil[item] = os.clock() + 1800
             craftNote = "Блендер: заказ " .. item .. " не принят, пропуск 30 мин"
         end
+    end
+
+    -- Blender order and the Dark Scythe goal for the web panel (panel/)
+    blenderPanelInfo = function(stats)
+        local info = { note = craftNote }
+        local bs = stats and type(stats.BlenderState) == "table" and stats.BlenderState or nil
+        if bs and bs.Recipe then
+            local r = getRecipe(tostring(bs.Recipe))
+            local unit = (r and tonumber(r.Time)) or 300
+            local count = tonumber(bs.Count) or 1
+            local playLoad, start = tonumber(stats.PlaytimeAtLoad), tonumber(bs.StartTime)
+            local left = nil
+            if playLoad and start then left = math.max(0, start + unit * count - (playLoad + time())) end
+            info.order = { recipe = tostring(bs.Recipe), count = count, secondsLeft = left, total = unit * count }
+        end
+        if darkScytheActive() then
+            local totals = type(stats.Totals) == "table" and stats.Totals or {}
+            local qpc = type(totals.QuestPoolCounts) == "table" and totals.QuestPoolCounts or {}
+            local items = {}
+            for _, it in ipairs(DARK_SCYTHE.items) do
+                table.insert(items, { key = it.key, have = eggCount(stats, it.key), need = it.amount })
+            end
+            info.goal = {
+                name = DARK_SCYTHE.name,
+                honey = tonumber(stats.Honey) or 0, honeyNeed = DARK_SCYTHE.honey,
+                quests = tonumber(qpc["Riley Bee"]) or 0, questsNeed = DARK_SCYTHE.rileyQuests,
+                items = items,
+            }
+        end
+        return info
     end
 
     -- One-line progress toward the goal for the menu
@@ -3054,7 +3084,7 @@ local hiveSlotSkipUntil = 0
 -- Gear comes before hive slots: the alt bought slots up to 32 bees while Golden Rake (20M) and
 -- Mondo Belt Bag (12.4M) sat unbought, because gear kept the next slot's price in reserve and
 -- every slot was bought first. Only gear up to GEAR_BEFORE_SLOT_MAX holds slots back.
-local gearWantCost = nil
+local gearWantCost, gearWantName = nil, nil
 local GEAR_BEFORE_SLOT_MAX = 300000000
 
 -- Honey price of the next hive slot when the hive is full, else nil (also used as a reserve for gear)
@@ -3228,7 +3258,7 @@ local function autoBuyEquipment()
     local now = os.clock()
     local bestPerGroup = {}
     local priceOf = {}
-    local wantCost = nil
+    local wantCost, wantName = nil, nil
     for _, g in ipairs(GEAR_UPGRADES) do
         local cost, ingredients, src = getGearPrice(g)
         -- Every ingredient (Glue, Blue Extract, ...) must already be in the inventory
@@ -3248,6 +3278,7 @@ local function autoBuyEquipment()
             and (not wantCost or cost < wantCost)
         then
             wantCost = cost
+            wantName = g.name
         end
         if not owned[g.name]
             and (not skipUntil or now >= skipUntil)
@@ -3263,7 +3294,7 @@ local function autoBuyEquipment()
         end
     end
 
-    gearWantCost = wantCost
+    gearWantCost, gearWantName = wantCost, wantName
 
     local toBuy = {}
     for _, g in pairs(bestPerGroup) do
@@ -4950,7 +4981,11 @@ local function farmFieldStep()
             if stats and qmod then
                 local readyToTurnIn = false
                 for _, aq in ipairs((stats.Quests and stats.Quests.Active) or {}) do
-                    if isQuestReady(qmod, aq.Name, stats) then
+                    -- Not for ignored NPCs: Bee Bear is not in the game, and its "ready"
+                    -- BeeBear21_9 made this hand in every 5 s
+                    local okDef, qdef = pcall(function() return qmod:Get(aq.Name) end)
+                    local npc = okDef and qdef and qdef.NPC or nil
+                    if not isIgnoredQuestNpc(npc) and isQuestReady(qmod, aq.Name, stats) then
                         readyToTurnIn = true
                         break
                     end
@@ -5378,6 +5413,118 @@ end)
 --------------------------------------------------------------------------------
 -- ЗАПУСК: ОЦЕНКА + ОСНОВНОЙ ЦИКЛ
 --------------------------------------------------------------------------------
+-- Web panel (panel/ in the repo): the bot's state in bss_panel_<UserId>.json every 3 s, read by
+-- bss-panel. Status changes are kept as an action log; item icons come from EggTypes (asset ids,
+-- the panel server fetches the images). Inside a function: the main chunk is at its 200 locals.
+if writefile then (function()
+    _G.BSS_PanelGen = (_G.BSS_PanelGen or 0) + 1
+    local gen = _G.BSS_PanelGen
+    local http = game:GetService("HttpService")
+    local file = "bss_panel_" .. tostring(player.UserId) .. ".json"
+    local actions, lastStatus = {}, nil
+    local iconCache = {}
+    local function icons(keys)
+        local missing = {}
+        for k in pairs(keys) do if iconCache[k] == nil then table.insert(missing, k) end end
+        if #missing > 0 then
+            runAsLocalScript(function()
+                local et = require(ReplicatedStorage:WaitForChild("EggTypes"))
+                for _, k in ipairs(missing) do
+                    local ok, d = pcall(et.Get, k)
+                    local id = ok and type(d) == "table" and tostring(d.Icon or "") or ""
+                    iconCache[k] = string.match(id, "%d+") or false
+                end
+            end)
+            for _, k in ipairs(missing) do if iconCache[k] == nil then iconCache[k] = false end end
+        end
+        local out = {}
+        for k in pairs(keys) do if iconCache[k] then out[k] = iconCache[k] end end
+        return out
+    end
+    local function snapshot()
+        local stats = getClientStats() or {}
+        local a = state.assessment or {}
+        local honey, pollen, capacity = readStats()
+        local eq = type(stats.EquippedAccessories) == "table" and stats.EquippedAccessories or {}
+        local equipment = { Tool = tostring(stats.EquippedCollector or "") }
+        for slot, name in pairs(eq) do equipment[tostring(slot)] = tostring(name) end
+        if stats.EquippedSprinkler then equipment.Sprinkler = tostring(stats.EquippedSprinkler) end
+        local lvlSum, lvlN = 0, 0
+        if type(stats.Honeycomb) == "table" then
+            for _, col in pairs(stats.Honeycomb) do
+                if type(col) == "table" then
+                    for _, cell in pairs(col) do
+                        local l = type(cell) == "table" and tonumber(cell.Lvl)
+                        if l then lvlSum += l lvlN += 1 end
+                    end
+                end
+            end
+        end
+        local iconKeys, inventory = {}, {}
+        for k, v in pairs(type(stats.Eggs) == "table" and stats.Eggs or {}) do
+            local n = tonumber(v)
+            if n and n > 0 then
+                table.insert(inventory, { key = tostring(k), count = n })
+                iconKeys[tostring(k)] = true
+            end
+        end
+        table.sort(inventory, function(x, y) return x.key < y.key end)
+        local blender = blenderPanelInfo and blenderPanelInfo(stats) or {}
+        if blender.order then iconKeys[blender.order.recipe] = true end
+        if blender.goal then for _, it in ipairs(blender.goal.items) do iconKeys[it.key] = true end end
+        local saving = {}
+        if blender.goal then
+            table.insert(saving, { label = blender.goal.name, have = honey, need = blender.goal.honeyNeed })
+        end
+        local slotCost, cells = getHiveSlotNeed(stats)
+        if gearWantCost then
+            table.insert(saving, { label = "Gear: " .. tostring(gearWantName), have = honey, need = gearWantCost })
+        end
+        if slotCost then
+            table.insert(saving, { label = string.format("Hive slot %d", (cells or 0) + 1), have = honey,
+                need = slotCost + (gearWantCost or 0) })
+        end
+        local quests = {}
+        for _, q in ipairs(a.questTargets or {}) do
+            table.insert(quests, { npc = q.npc, name = q.questName, what = q.zone or q.color or "Pollen",
+                have = q.current, need = q.amount, ready = q.canComplete == true, skipped = isQuestSkipped(q) })
+        end
+        for _, m in ipairs(a.mobQuestTargets or {}) do
+            table.insert(quests, { npc = m.npc, name = m.questName, what = m.monsterType,
+                have = m.current, need = m.amount, mob = true, skipped = isQuestSkipped(m) })
+        end
+        return {
+            time = os.time(), name = player.Name, userId = player.UserId,
+            running = state.running == true, status = state.status, reason = state.reason,
+            nextGoal = a.nextGoal, phase = a.phase, color = a.hiveColor, endgame = a.endgame == true,
+            bees = a.beeCount, cells = tonumber(stats.UnlockedCells), avgLevel = lvlN > 0 and lvlSum / lvlN or nil,
+            honey = honey, pollen = pollen, capacity = capacity,
+            equipment = equipment, saving = saving, blender = blender, quests = quests,
+            inventory = inventory, icons = icons(iconKeys), actions = actions,
+        }
+    end
+    task.spawn(function()
+        local tick = 0
+        while _G.BSS_PanelGen == gen do
+            local st = tostring(state.status or "")
+            if st ~= lastStatus then
+                lastStatus = st
+                table.insert(actions, 1, { t = os.time(), status = st, reason = tostring(state.reason or "") })
+                if #actions > 60 then table.remove(actions) end
+            end
+            tick += 1
+            if tick % 3 == 0 then
+                local ok, data = pcall(snapshot)
+                if ok then
+                    local ok2, json = pcall(http.JSONEncode, http, data)
+                    if ok2 then pcall(writefile, file, json) end
+                end
+            end
+            task.wait(1)
+        end
+    end)
+end)() end
+
 _G.BSS_FuzzyAlt = {
     -- Why a field is or is not available, for debugging from the console
     AvoidLog = function() return table.concat(avoidLog, "\n") end,
