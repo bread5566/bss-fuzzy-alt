@@ -62,6 +62,15 @@
             border-radius: 8px; padding: 6px 10px; width: 240px; font: inherit; }
   .inv div.hide { display: none; }
   .inv { max-height: 520px; overflow: auto; }
+  .ings { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .ings span { display: flex; align-items: center; gap: 4px; background: var(--card2); border: 1px solid var(--line);
+               border-radius: 6px; padding: 2px 7px 2px 3px; font-size: 12px; }
+  .ings span.miss { border-color: #7a3328; color: #ffb3a6; }
+  .ings img, .ings .ph { width: 20px; height: 20px; }
+  .gp { margin: 10px 0; }
+  .gp .top { display: flex; justify-content: space-between; gap: 8px; }
+  .gp .top span:last-child { color: var(--dim); white-space: nowrap; }
+  .gp .grp { color: var(--dim); font-size: 11px; margin-right: 6px; }
   .gear h3 { font-size: 11px; color: var(--dim); font-weight: 400; margin: 8px 0 4px; }
   details summary { cursor: pointer; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
   .empty { color: var(--dim); font-style: italic; }
@@ -154,6 +163,7 @@ function card(a) {
     <section><h2>Doing now</h2><div class="now">${esc(a.status || "–")}</div><div class="why">${esc(a.reason || "")}</div>
       ${a.nextGoal ? `<div class="why" style="margin-top:6px">Goal: ${esc(a.nextGoal)}</div>` : ""}</section>
     <section><h2>Saving for</h2>${saving}</section>
+    <section><h2>Gear plan</h2>${planHtml(a)}</section>
     <section><h2>Blender</h2>${blender}</section>
     ${goal}
     <section><h2>Equipment</h2><div class="eq">${eq || '<span class="empty">–</span>'}</div></section>
@@ -164,6 +174,19 @@ function card(a) {
   </div>`;
 }
 
+function planHtml(a) {
+  const plan = a.gearPlan || [];
+  if (!plan.length) return '<span class="empty">Nothing left to buy</span>';
+  const GROUP = { Tool: "Tool", Bag: "Bag", Belt: "Belt", Boots: "Boots", Mask: "Mask", Sprinkler: "Sprinkler" };
+  return plan.map(p => {
+    const ings = (p.ingredients || []).map(i => `<span class="${i.have < i.need ? "miss" : ""}">${icon(a, i.key, "")}${esc(niceKey(i.key))} ${fmt(i.have)}/${fmt(i.need)}</span>`).join("");
+    const missing = (p.ingredients || []).filter(i => i.have < i.need).length;
+    const state = a.honey >= p.cost && !missing ? "ready to buy" : missing ? `missing ${missing} ingredient${missing > 1 ? "s" : ""}` : "saving honey";
+    return `<div class="gp"><div class="top"><span><span class="grp">${GROUP[p.group] || esc(p.group)}</span>${esc(p.name)}</span>
+      <span>${fmt(Math.min(a.honey, p.cost))} / ${fmt(p.cost)} · ${state}</span></div>${bar(a.honey, p.cost)}
+      ${ings ? `<div class="ings">${ings}</div>` : ""}</div>`;
+  }).join("");
+}
 function filterText() { return document.getElementById("filter").value.trim().toLowerCase(); }
 function gearHtml(g) {
   if (!g) return '<span class="empty">–</span>';

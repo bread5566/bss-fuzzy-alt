@@ -3259,8 +3259,22 @@ local function autoBuyEquipment()
     local bestPerGroup = {}
     local priceOf = {}
     local wantCost, wantName = nil, nil
+    -- Plan for the panel: per group, the next item up and what it still needs
+    local plan = {}
     for _, g in ipairs(GEAR_UPGRADES) do
         local cost, ingredients, src = getGearPrice(g)
+        if not owned[g.name] and g.tier > (curTier[g.group] or 0) and (curTier[g.group] or 0) < 999
+            and (not plan[g.group] or g.tier < plan[g.group].tier)
+            and (g.cat ~= "Sprinkler" or canPurchaseItem(g.name, "Sprinkler", stats))
+        then
+            local ings = {}
+            for ingName, ingAmount in pairs(ingredients) do
+                local key, have = findInventoryItem(stats, ingName)
+                table.insert(ings, { key = key or ingName, have = have or 0, need = ingAmount })
+            end
+            table.sort(ings, function(x, y) return tostring(x.key) < tostring(y.key) end)
+            plan[g.group] = { group = g.group, name = g.name, tier = g.tier, cost = cost, ingredients = ings }
+        end
         -- Every ingredient (Glue, Blue Extract, ...) must already be in the inventory
         local hasIngredients = true
         for ingName, ingAmount in pairs(ingredients) do
@@ -3295,6 +3309,10 @@ local function autoBuyEquipment()
     end
 
     gearWantCost, gearWantName = wantCost, wantName
+    local planList = {}
+    for _, it in pairs(plan) do table.insert(planList, it) end
+    table.sort(planList, function(x, y) return x.cost < y.cost end)
+    state.gearPlan = planList
 
     local toBuy = {}
     for _, g in pairs(bestPerGroup) do
@@ -5487,6 +5505,12 @@ if writefile then (function()
         if blender.goal then
             table.insert(saving, { label = blender.goal.name, have = honey, need = blender.goal.honeyNeed })
         end
+        for _, gp in ipairs(state.gearPlan or {}) do
+            for _, ing in ipairs(gp.ingredients) do
+                iconKeys[ing.key] = true
+                ing.have = tonumber(type(stats.Eggs) == "table" and stats.Eggs[ing.key]) or ing.have
+            end
+        end
         local slotCost, cells = getHiveSlotNeed(stats)
         if gearWantCost then
             table.insert(saving, { label = "Gear: " .. tostring(gearWantName), have = honey, need = gearWantCost })
@@ -5511,7 +5535,7 @@ if writefile then (function()
             bees = a.beeCount, cells = tonumber(stats.UnlockedCells), avgLevel = lvlN > 0 and lvlSum / lvlN or nil,
             honey = honey, pollen = pollen, capacity = capacity,
             equipment = equipment, saving = saving, blender = blender, quests = quests,
-            inventory = inventory, gear = gear, icons = icons(iconKeys), actions = actions,
+            inventory = inventory, gear = gear, gearPlan = state.gearPlan, icons = icons(iconKeys), actions = actions,
         }
     end
     task.spawn(function()
