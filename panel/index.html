@@ -58,13 +58,20 @@
   .inv div { background: var(--card2); border-radius: 8px; padding: 6px 4px; text-align: center; font-size: 11px; }
   .inv img, .inv .ph { width: 36px; height: 36px; display: block; margin: 0 auto 2px; }
   .inv .c { font-weight: 600; } .inv .k { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #filter { margin-left: 24px; background: var(--card); border: 1px solid var(--line); color: var(--text);
+            border-radius: 8px; padding: 6px 10px; width: 240px; font: inherit; }
+  .inv div.hide { display: none; }
+  .inv { max-height: 520px; overflow: auto; }
+  .gear h3 { font-size: 11px; color: var(--dim); font-weight: 400; margin: 8px 0 4px; }
   details summary { cursor: pointer; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
   .empty { color: var(--dim); font-style: italic; }
   .err { padding: 40px; text-align: center; color: var(--dim); }
 </style>
 </head>
 <body>
-<header><div class="hex"></div><h1>BSS Bot Panel</h1><span class="upd" id="upd">loading…</span></header>
+<header><div class="hex"></div><h1>BSS Bot Panel</h1>
+  <input id="filter" type="search" placeholder="Filter inventory…" autocomplete="off">
+  <span class="upd" id="upd">loading…</span></header>
 <main id="main"></main>
 <script>
 const SUFFIX = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
@@ -130,7 +137,8 @@ function card(a) {
     || `<div class="empty">No active quest tasks</div>`;
 
   const log = (a.actions || []).map(x => `<div><span class="t">${clock(x.t)}</span><span>${esc(x.status)}<br><span class="r">${esc(x.reason)}</span></span></div>`).join("");
-  const inv = (a.inventory || []).map(it => `<div title="${esc(it.key)}">${icon(a, it.key, "")}<div class="c">${fmt(it.count)}</div><div class="k">${esc(niceKey(it.key))}</div></div>`).join("");
+  const f = filterText();
+  const inv = (a.inventory || []).map(it => `<div data-k="${esc(niceKey(it.key).toLowerCase())}" class="${f && !niceKey(it.key).toLowerCase().includes(f) ? "hide" : ""}" title="${esc(it.key)}">${icon(a, it.key, "")}<div class="c">${fmt(it.count)}</div><div class="k">${esc(niceKey(it.key))}</div></div>`).join("");
   const cap = a.capacity || 0;
 
   return `<div class="acc">
@@ -151,20 +159,34 @@ function card(a) {
     <section><h2>Equipment</h2><div class="eq">${eq || '<span class="empty">–</span>'}</div></section>
     <section><h2>Quests</h2>${quests}</section>
     <section><h2>Action log</h2><div class="log">${log || '<div class="empty">–</div>'}</div></section>
-    <section><details><summary>Inventory (${(a.inventory || []).length})</summary><div class="inv" style="margin-top:8px">${inv}</div></details></section>
+    <section><h2>Inventory (${(a.inventory || []).length} items)</h2><div class="inv">${inv || '<span class="empty">–</span>'}</div></section>
+    <section class="gear"><h2>Owned gear</h2>${gearHtml(a.gear)}</section>
   </div>`;
 }
 
-const openInv = new Set();
+function filterText() { return document.getElementById("filter").value.trim().toLowerCase(); }
+function gearHtml(g) {
+  if (!g) return '<span class="empty">–</span>';
+  const names = { Collectors: "Tools", Accessories: "Bags & accessories", Sprinklers: "Sprinklers" };
+  return Object.entries(names).map(([k, label]) => (g[k] && g[k].length)
+    ? `<h3>${label}</h3><div class="eq">${g[k].map(n => `<span>${esc(n)}</span>`).join("")}</div>` : "").join("");
+}
+function applyFilter() {
+  const f = filterText();
+  document.querySelectorAll(".inv div[data-k]").forEach(el => el.classList.toggle("hide", !!f && !el.dataset.k.includes(f)));
+}
+document.getElementById("filter").addEventListener("input", applyFilter);
+const scrolls = {};
 async function refresh() {
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
     const list = await r.json();
-    document.querySelectorAll(".acc").forEach((el, i) => { const d = el.querySelector("details"); if (d) (d.open ? openInv.add(i) : openInv.delete(i)); });
+    // Keep the scroll position of the inventory and log lists across refreshes
+    document.querySelectorAll(".acc").forEach((el, i) => el.querySelectorAll(".inv, .log").forEach((l, j) => scrolls[i + ":" + j] = l.scrollTop));
     list.sort((x, y) => (y.bees || 0) - (x.bees || 0));
     const m = document.getElementById("main");
     m.innerHTML = list.length ? list.map(card).join("") : `<div class="err">No bot state yet</div>`;
-    m.querySelectorAll(".acc").forEach((el, i) => { if (openInv.has(i)) el.querySelector("details").open = true; });
+    m.querySelectorAll(".acc").forEach((el, i) => el.querySelectorAll(".inv, .log").forEach((l, j) => l.scrollTop = scrolls[i + ":" + j] || 0));
     document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
   } catch (e) {
     document.getElementById("upd").textContent = "server not reachable";

@@ -5469,6 +5469,17 @@ if writefile then (function()
             end
         end
         table.sort(inventory, function(x, y) return x.key < y.key end)
+        -- Bought gear (no icons in the game's modules, names only)
+        local gear = {}
+        for _, kind in ipairs({ "Collectors", "Accessories", "Sprinklers" }) do
+            local list, seen = {}, {}
+            for k, v in pairs(type(stats[kind]) == "table" and stats[kind] or {}) do
+                local nm = type(v) == "string" and v or (v and tostring(k)) or nil
+                if nm and not seen[nm] then seen[nm] = true table.insert(list, nm) end
+            end
+            table.sort(list)
+            gear[kind] = list
+        end
         local blender = blenderPanelInfo and blenderPanelInfo(stats) or {}
         if blender.order then iconKeys[blender.order.recipe] = true end
         if blender.goal then for _, it in ipairs(blender.goal.items) do iconKeys[it.key] = true end end
@@ -5500,7 +5511,7 @@ if writefile then (function()
             bees = a.beeCount, cells = tonumber(stats.UnlockedCells), avgLevel = lvlN > 0 and lvlSum / lvlN or nil,
             honey = honey, pollen = pollen, capacity = capacity,
             equipment = equipment, saving = saving, blender = blender, quests = quests,
-            inventory = inventory, icons = icons(iconKeys), actions = actions,
+            inventory = inventory, gear = gear, icons = icons(iconKeys), actions = actions,
         }
     end
     task.spawn(function()
