@@ -4745,6 +4745,9 @@ local function farmFieldStep()
     -- Bosses and the Ant Challenge come before mob hunting: they were only checked inside the
     -- field loop, which a steady round of berry and quest mobs kept the bot out of, so an ant
     -- quest (Riley's Fire Ants) waited with passes in hand. Both rate-limit themselves.
+    -- The blender too (rate-limited to one server check per 20 s): it was only checked in the
+    -- field loop and at the hive, so a finished Glitter order sat uncollected during hunting.
+    manageBlender()
     if runBosses() or runAntChallenge() then
         assessAccount()
         return
