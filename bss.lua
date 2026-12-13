@@ -95,7 +95,9 @@ local CONFIG = {
     -- Quests from these NPCs are ignored completely (no farming for them, no new quests taken).
     -- Ready quests are still turned in for the free reward.
     -- Matched by substring, case-insensitive ("dapper" matches "Dapper Bear")
-    IgnoredQuestNpcs = { "dapper" },
+    -- "bee bear": the event Bee Bear is not in the game, so its quests can be neither done nor
+    -- handed in (BeeBear21_9 sat "ready" and pulled the bot to hand it in)
+    IgnoredQuestNpcs = { "dapper", "bee bear" },
     -- Pollen colour the account is built for: "Red", "Blue" or "White", chosen in the menu and saved
     -- per account. Picks the farm field when no quest needs one and, in the endgame, whose repeatable
     -- quests come first (Riley Bee for red, Bucko Bee for blue).
@@ -1449,6 +1451,16 @@ local NPC_PRIORITY_MULT = {
     ["Polar Bear"]   = 0.5, -- lowest priority: only when nothing else is close
 }
 
+-- Endgame: these bears' quests come last. Their tasks are still done on the way (mobs, pollen
+-- when nothing else is close), but they never send the bot to the Ant Challenge on their own:
+-- Panda's ant task took a pass while a Riley quest waited to be handed in.
+local ENDGAME_LOW_PRIORITY_NPC = { ["Panda Bear"] = true }
+local function npcPriorityMult(npc)
+    local a = state.assessment
+    if a and a.endgame and ENDGAME_LOW_PRIORITY_NPC[npc] then return 0.3 end
+    return NPC_PRIORITY_MULT[npc] or 1.0
+end
+
 local NPC_QUEST_WEIGHT = {
     ["Black Bear"]   = 100, -- доп. мёд за квесты + яйца (Silver/Gold/Diamond/Mythic)
     ["Science Bear"] = 85,
@@ -1660,7 +1672,7 @@ local function chooseBestField()
                 local remaining = math.max(0, (qt.amount or 0) - (qt.current or 0))
                 -- Difficulty = how many full bags are still needed (+0.5 for the trip)
                 local fills = remaining / cap + 0.5
-                local mult = NPC_PRIORITY_MULT[qt.npc] or 1.0
+                local mult = npcPriorityMult(qt.npc)
                 local a = state.assessment
                 if a.endgame and a.hiveColor and FOCUS_QUEST_BEE[a.hiveColor] == qt.npc then
                     mult = 3.0
@@ -3460,8 +3472,8 @@ local function findReadyMobQuestTarget()
     -- Main bears first, then the quest with the fewest kills left
     table.sort(mobTargets, function(a, b)
         if (a.berries == true) ~= (b.berries == true) then return not a.berries end
-        local ma = NPC_PRIORITY_MULT[a.npc] or 1.0
-        local mb = NPC_PRIORITY_MULT[b.npc] or 1.0
+        local ma = npcPriorityMult(a.npc)
+        local mb = npcPriorityMult(b.npc)
         if ma ~= mb then return ma > mb end
         return ((a.amount or 0) - (a.current or 0)) < ((b.amount or 0) - (b.current or 0))
     end)
@@ -4422,7 +4434,8 @@ do
         local n = 0
         for _, mt in ipairs(state.assessment.mobQuestTargets or {}) do
             local t = string.lower(tostring(mt.monsterType or ""))
-            if string.find(t, "ant$") and (mt.current or 0) < (mt.amount or 0) and not isQuestSkipped(mt) then
+            if string.find(t, "ant$") and (mt.current or 0) < (mt.amount or 0) and not isQuestSkipped(mt)
+                and not (state.assessment.endgame and ENDGAME_LOW_PRIORITY_NPC[mt.npc]) then
                 n += (mt.amount or 0) - (mt.current or 0)
             end
         end
@@ -4512,6 +4525,10 @@ do
         if os.clock() - lastTry < 30 then return false end
         lastTry = os.clock()
         if antTasksLeft() <= 0 then return false end
+        -- A finished quest is handed in first (at the hive trip), not after a minute of ants
+        for _, qt in ipairs(state.assessment.questTargets or {}) do
+            if qt.canComplete and not isIgnoredQuestNpc(qt.npc) then return false end
+        end
         local stats = getQuestStats(0)
         local passes = stats and type(stats.Eggs) == "table" and tonumber(stats.Eggs.AntPass) or 0
         if passes <= 0 then return false end
@@ -4741,6 +4758,7 @@ local function pickCrosshair(fieldPart, pos, threats)
     return lastVisited, true
 end
 
+local lastReadyHandIn, readyHandInTried = 0, {}
 local function farmFieldStep()
     -- Bosses and the Ant Challenge come before mob hunting: they were only checked inside the
     -- field loop, which a steady round of berry and quest mobs kept the bot out of, so an ant
@@ -4748,6 +4766,23 @@ local function farmFieldStep()
     -- The blender too (rate-limited to one server check per 20 s): it was only checked in the
     -- field loop and at the hive, so a finished Glitter order sat uncollected during hunting.
     manageBlender()
+    -- A finished quest is handed in right away: it used to wait for the hive trip, which with a
+    -- big hive and mob hunting could be a long time (a Riley quest sat ready while the bot left
+    -- for ants). Each quest is tried once per 10 min, so one the NPC will not take (Bee Bear's
+    -- BeeBear21_9 stays "ready") does not pull the bot to the hive every minute.
+    if os.clock() - lastReadyHandIn > 20 then
+        for _, qt in ipairs(state.assessment.questTargets or {}) do
+            local k = tostring(qt.npc) .. "/" .. tostring(qt.questName)
+            if qt.canComplete and not isIgnoredQuestNpc(qt.npc)
+                and os.clock() - (readyHandInTried[k] or -math.huge) > 600 then
+                readyHandInTried[k] = os.clock()
+                lastReadyHandIn = os.clock()
+                interactWithQuestNPCs()
+                assessAccount()
+                return
+            end
+        end
+    end
     if runBosses() or runAntChallenge() then
         assessAccount()
         return
@@ -4838,7 +4873,7 @@ local function farmFieldStep()
             -- Если какой-то квест уже готов к сдаче или прошло 90 с — идем к NPC
             local hasReadyQuest = false
             for _, qt in ipairs(state.assessment.questTargets or {}) do
-                if qt.canComplete then
+                if qt.canComplete and not isIgnoredQuestNpc(qt.npc) then
                     hasReadyQuest = true
                     break
                 end
