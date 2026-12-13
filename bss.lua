@@ -1092,6 +1092,27 @@ do
         return nil, nil, nil, table.concat(m, ", ")
     end
 
+    -- Gear ingredients (every account): the missing Red Extract, Enzymes, Glue... of the next
+    -- gear per group (state.gearPlan from autoBuyEquipment), cheapest gear first. The blender
+    -- used to run only for the red endgame's Dark Scythe, so the alt sat on 1.9K strawberries
+    -- without the one Red Extract its Beekeeper's Boots needed.
+    local function pickGearCraft(stats)
+        local missing = {}
+        for _, gp in ipairs(state.gearPlan or {}) do
+            for _, ing in ipairs(gp.ingredients or {}) do
+                local short = (ing.need or 0) - eggCount(stats, ing.key)
+                if short > 0 and getRecipe(ing.key) then
+                    local item, count, raw = resolveCraft(stats, ing.key, short)
+                    if item then return item, count, gp.name end
+                    if raw then missing[raw] = true end
+                end
+            end
+        end
+        local m = {}
+        for k in pairs(missing) do table.insert(m, k) end
+        return nil, nil, nil, table.concat(m, ", ")
+    end
+
     local blenderOrder = nil      -- our own order: { recipe, count, doneAt, before }
     local foreignOrderSeen = {}   -- StartTime -> os.clock() when first seen (orders placed by hand)
     local blenderTimeFactor = 1.0 -- grows if an order turned out not to be finished at doneAt
@@ -1137,7 +1158,6 @@ do
     end
 
     manageBlender = function()
-        if not darkScytheActive() then return end
         if os.clock() - lastBlenderCheck < 20 then return end
         lastBlenderCheck = os.clock()
         local events = getEventsFolder()
@@ -1145,7 +1165,8 @@ do
         if not bc then return end
         local stats = getQuestStats(0)
         if not stats then return end
-        if restockRoyalJelly(stats) then stats = getQuestStats(0) or stats end
+        local scythe = darkScytheActive()
+        if scythe and restockRoyalJelly(stats) then stats = getQuestStats(0) or stats end
 
         local bs = type(stats.BlenderState) == "table" and stats.BlenderState or nil
         if bs then
@@ -1192,7 +1213,18 @@ do
             return
         end
 
-        local item, count, forGoal, missing = pickGoalCraft(stats)
+        local item, count, forGoal, missing
+        if scythe then
+            item, count, forGoal, missing = pickGoalCraft(stats)
+        end
+        if not item then
+            local gi, gc, gg, gm = pickGearCraft(stats)
+            if gi then
+                item, count, forGoal = gi, gc, gg
+            elseif not scythe then
+                missing = gm
+            end
+        end
         if not item then
             craftNote = (missing and missing ~= "") and ("Блендер: не хватает " .. missing) or "Блендер: крафт по цели не нужен"
             return
