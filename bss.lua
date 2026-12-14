@@ -768,6 +768,10 @@ local function scanActiveQuests()
     -- "Catch N <Colour> Bloom Petals [in the X Field]": Have Total tasks tagged Petals/Caught
     local petalTargets = {}
     state.assessment.petalTargets = petalTargets
+    -- Other "Collect N <Tag> Tokens" tasks (Riley's Rage tokens): shown in the panel, and a Rage
+    -- task sends the bot to Commando Chick (runBosses)
+    local tokenTargets = {}
+    state.assessment.tokenTargets = tokenTargets
     local stats = getQuestStats()
     local qmod = getQuestsModule()
 
@@ -847,6 +851,16 @@ local function scanActiveQuests()
                                     current = curVal,
                                 })
                             end
+                            table.insert(summaryParts, string.format("%s tokens %d/%d", t.Tag, curVal, taskAmt))
+                        elseif not done and t.Type == "Collect Tokens" and type(t.Tag) == "string" then
+                            table.insert(tokenTargets, {
+                                npc = npc,
+                                questName = qname,
+                                tag = t.Tag,
+                                repeatable = qdef.Repeatable == true,
+                                amount = taskAmt,
+                                current = curVal,
+                            })
                             table.insert(summaryParts, string.format("%s tokens %d/%d", t.Tag, curVal, taskAmt))
                         elseif not done and t.Type == "Defeat Monsters" and t.MonsterType then
                             table.insert(mobQuestTargets, {
@@ -4244,9 +4258,21 @@ do
         -- Off until its coconut marks can be read: four fights on the main account (48 bees) all
         -- ended with the player dead within 20 s and the crab at 245K+ of 250K
         { spawner = "CoconutCrab",      name = "Coconut Crab",   radius = 50, maxSec = 600, front = true, off = true },
+        -- ~415K HP, ~1K a second from the main hive (48 bees): about 7 minutes.
+        -- Only while a quest wants Rage tokens (Riley's "Rampage": 191 of them came at ~1 a
+        -- minute from farming). Its MonsterLevel is a ModuleScript (a function of the player),
+        -- not a number, so the level check is skipped for it.
+        { spawner = "Commando Chick",   name = "Commando Chick", radius = 32, maxSec = 600, needTokens = "Rage", anyLevel = true },
     }
     local retryAt = {}
     local lastCheck = 0
+
+    local function tokensWanted(tag)
+        for _, t in ipairs(state.assessment.tokenTargets or {}) do
+            if t.tag == tag and (t.current or 0) < (t.amount or 0) and not isQuestSkipped(t) then return true end
+        end
+        return false
+    end
 
     -- Average level of the bees in the hive (stats.Honeycomb[x][y].Lvl)
     local function avgBeeLevel()
@@ -4514,7 +4540,9 @@ do
             local sp = spawners:FindFirstChild(b.spawner)
             local lvlObj = sp and sp:FindFirstChild("MonsterLevel")
             local bossLvl = lvlObj and lvlObj:IsA("ValueBase") and tonumber(lvlObj.Value)
-            if sp and not b.off and bossLvl and avg and avg >= bossLvl + 2 and os.clock() >= (retryAt[b.name] or 0) and spawnerReady(sp) then
+            local lvlOk = (b.anyLevel and (not b.needTokens or tokensWanted(b.needTokens)))
+                or (not b.needTokens and bossLvl and avg and avg >= bossLvl + 2)
+            if sp and not b.off and lvlOk and os.clock() >= (retryAt[b.name] or 0) and spawnerReady(sp) then
                 local killed = fight(b, sp)
                 -- Not killed (no spawn, timed out, died): leave it for 15 min
                 retryAt[b.name] = os.clock() + (killed and 120 or 900)
@@ -5569,6 +5597,10 @@ if writefile then (function()
         for _, m in ipairs(a.mobQuestTargets or {}) do
             table.insert(quests, { npc = m.npc, name = m.questName, what = m.monsterType,
                 have = m.current, need = m.amount, mob = true, skipped = isQuestSkipped(m) })
+        end
+        for _, t in ipairs(a.tokenTargets or {}) do
+            table.insert(quests, { npc = t.npc, name = t.questName, what = t.tag .. " tokens",
+                have = t.current, need = t.amount, skipped = isQuestSkipped(t) })
         end
         return {
             time = os.time(), name = player.Name, userId = player.UserId,
